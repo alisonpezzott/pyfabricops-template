@@ -552,10 +552,24 @@ back what differs, and `--reconcile` checks a workspace by hand at any time.
 
 ## Fabric Apps
 
-A Fabric App has no item definition to export or import yet, so neither
-Fabric Git integration nor pyfabricops moves it: `scripts/deploy_app.py`
+A Fabric App goes one of two ways.
+
+**From the workspace connected to Git (no Node).** Fabric Git integration
+writes a Fabric App of dev in `fabric-workspace/<name>.AppBackend/`:
+`rayfin.yml`, the schema of its database (`data/dab-config.json`) and its
+built frontend (`frontend/static-app.zip`). `scripts/deploy.py` creates or
+updates the app from that definition, after the other items, and Fabric
+makes the SQL database and the functions of its backend. The IDs of dev
+become those of the target in `rayfin.yml` and in the files of the
+frontend, as the ID of a semantic model the code of the app holds. The
+frontend finds its backend at run time, from the `rayfin.config.json` the
+app is served with, so the build of dev serves prod. Nothing builds the
+app in the pipeline: it is the build of dev, as last committed.
+
+**From its Rayfin project in `apps/<name>/`.** `scripts/deploy_app.py`
 runs the [Rayfin CLI](https://learn.microsoft.com/fabric/apps/cli-reference)
-(`rayfin up`) for each app of the environment, after the workspace:
+(`rayfin up`) for each app of the environment, after the workspace, and
+builds it for each one:
 
 1. looks up the workspace of the app and the semantic models it reads, by
    name, so the repository holds no ID of the tenant;
@@ -593,8 +607,11 @@ Every environment of an app binds the same aliases, as its code reads
 them all. An app is deployed only to the environments that list it, and
 only once its folder holds `package.json` (see `apps/README.md`).
 
+Pick one way for each app: the same app in `fabric-workspace/` and in
+`apps/` would be deployed twice.
+
 **Only the owner of a Fabric App can deploy to it.** Being Admin of the
-workspace is not enough: `rayfin up` by anyone else fails with
+workspace is not enough: a deployment by anyone else fails with
 `403 Forbidden: Only AppBackend artifact owner can perform this operation`.
 The identity that first deploys an app becomes its owner, and stays so.
 So each environment that has apps has a service principal of its own,

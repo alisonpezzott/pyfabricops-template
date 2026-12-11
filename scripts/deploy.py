@@ -99,10 +99,13 @@ in the same tenant: across tenants, the repository has no environment
 connected to Git. A repository with no item deploys nothing and calls
 nothing.
 
-The items of the Fabric Apps (see deploy_app.py) are not the script's,
-whether the environment lists them or Fabric Git integration wrote them in
-the repository: it never deploys them, --reconcile does not count them as
-orphans, and --allow-deletions never deletes them.
+A Fabric App that Fabric Git integration wrote in the repository, with
+its built frontend, is created or updated from that definition, after the
+other items, with the IDs of dev put as the target's, those in its
+frontend too. Fabric makes the database and the functions of its backend.
+The apps of apps/ are deploy_app.py's. Neither the items of a Fabric App
+nor those of its backend count as orphans of --reconcile, and
+--allow-deletions never deletes them.
 
 A variable library is sent as it is: its value sets hold what differs
 between environments, for the items that read it. The value set of the
@@ -163,6 +166,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import re
@@ -170,6 +174,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -206,8 +211,8 @@ ITEM_TYPES = [t for t in pf.DEPLOY_ORDER if t != "DataPipeline"] + [
 WITHOUT_GIT = ("VariableLibrary", "SemanticModel", "Report")
 # What a workspace holds without a capacity, as a Pro workspace.
 ANY_WORKSPACE = ("SemanticModel", "Report")
-# What rayfin up makes in a workspace for a Fabric App: its item, and the
-# database and functions of its backend, which deploy_app.py deploys.
+# What a workspace holds of a Fabric App: its item, and the database and
+# functions Fabric makes for its backend.
 APP_TYPES = ("AppBackend", "SQLDatabase", "UserDataFunction")
 # What holds data, so that no run deletes it, even as an orphan.
 HOLDS_DATA = (
@@ -326,10 +331,102 @@ def by_hand(items: Sequence[SourceItem]) -> list[SourceItem]:
 def fabric_apps(items: Sequence[SourceItem]) -> list[SourceItem]:
     """
     The Fabric Apps among the items, as Fabric Git integration writes them
-    for a workspace connected to Git: deploy_app.py deploys them, from
-    their Rayfin project in apps/, never this script.
+    for a workspace connected to Git, with their built frontend.
     """
     return [item for item in items if item.item_type == "AppBackend"]
+
+
+def app_definition(app: SourceItem, ids: Any) -> dict[str, Any]:
+    """
+    The definition of a Fabric App, from its folder in the staging copy.
+
+    The frontend is built once, in dev. It reads its backend at run time,
+    from the rayfin.config.json of the app it is served by, but an ID the
+    code of the app holds, as that of a semantic model, is the one of dev:
+    with ids, the pf.WorkspaceIdMap from dev to the target, the files of
+    static-app.zip are translated too.
+    """
+    parts = []
+    for file in sorted(p for p in app.folder.rglob("*") if p.is_file()):
+        data = file.read_bytes()
+        if ids is not None and file.suffix == ".zip":
+            data = translated_zip(file, ids)
+        parts.append(
+            {
+                "path": file.relative_to(app.folder).as_posix(),
+                "payload": base64.b64encode(data).decode(),
+                "payloadType": "InlineBase64",
+            }
+        )
+    return {"parts": parts}
+
+
+def translated_zip(file: Path, ids: Any) -> bytes:
+    """A zip file, with the IDs of dev in its files put as the target's."""
+    with tempfile.TemporaryDirectory(prefix="app-") as folder:
+        with zipfile.ZipFile(file) as archive:
+            archive.extractall(folder)
+        ids.translate(folder)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(Path(folder).rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(folder).as_posix())
+        return out.getvalue()
+
+
+def deploy_fabric_apps(
+    workspace_id: str, items: Sequence[SourceItem], ids: Any
+) -> bool:
+    """
+    Create or update each Fabric App of the repository from its definition;
+    True when all went well. Fabric makes the database and the functions of
+    its backend with it. It goes after the other items, as it refers to
+    them, such as the semantic model of a connector.
+    """
+    apps = fabric_apps(items)
+    if not apps:
+        return True
+    if ids is not None:
+        ids.reload_target()
+        for app in apps:
+            ids.translate(app.folder)
+    target = list_workspace(workspace_id)
+    ok = True
+    for app in apps:
+        print(f"-- {label(app.key)}...")
+        definition = app_definition(app, ids)
+        existing = target.get(app.key)
+        if existing is None:
+            result = pf.api_request(
+                f"/workspaces/{workspace_id}/items",
+                method="post",
+                payload={
+                    "displayName": app.name,
+                    "type": "AppBackend",
+                    "definition": definition,
+                },
+                support_lro=True,
+                return_result=True,
+            )
+            done = "created"
+        else:
+            result = pf.api_request(
+                f"/workspaces/{workspace_id}/items/{existing['id']}"
+                "/updateDefinition",
+                method="post",
+                payload={"definition": definition},
+                params={"updateMetadata": True},
+                support_lro=True,
+                return_result=True,
+            )
+            done = "updated"
+        if result.success:
+            print(f"{label(app.key)}: {done}.")
+        else:
+            print(f"{label(app.key)}: {result.error}")
+            ok = False
+    return ok
 
 
 def unsupported(
@@ -1455,17 +1552,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{label(item.key)}: not deployed; the one made by hand in "
                 f"{environment.name} is used."
             )
-        declared = {app.item for app in environment.apps.values()}
-        for item in fabric_apps(items):
-            print(
-                f"{label(item.key)}: a Fabric App, deployed by deploy_app.py"
-                + (
-                    "."
-                    if item.name in declared
-                    else ", once its Rayfin project is in apps/ and listed "
-                    f"under apps of {environment.where}."
-                )
-            )
         given = read_parameters(environment, items)
         value_set = read_value_set(environment, items)
         # Those of the file, and of the repository for the others.
@@ -1494,8 +1580,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         # pyfabricops reads the items made by hand as unmanaged, though
         # the repository has them: no line, and no difference, for them.
-        # Nor for the items of the Fabric Apps of the environment, which
-        # deploy_app.py deploys.
+        # Nor for the items of the Fabric Apps, which go apart.
         apps = app_items(reconciliation, environment, items)
         made = {f"UNMANAGED {i.name}.{i.item_type}:" for i in by_hand(items)}
         made |= {f"UNMANAGED {name}.{item_type}:" for item_type, name in apps}
@@ -1541,6 +1626,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         verb = "deletes" if args.allow_deletions else "would delete"
         for key in deleted:
             print(f"{label(key)}: an orphan --allow-deletions {verb}.")
+        for item in fabric_apps(items):
+            print(
+                f"{label(item.key)}: a Fabric App, created or updated from "
+                "its definition after the other items."
+            )
         if args.plan:
             return 0
 
@@ -1582,6 +1672,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target, items, start=True
             ):
                 return 1
+        if not deploy_fabric_apps(target, items, ids):
+            return 1
         if args.allow_deletions and not delete_orphans(target, deleted):
             return 1
         published = publish_data_agents(target, results)
