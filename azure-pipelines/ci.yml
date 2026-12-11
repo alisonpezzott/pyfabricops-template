@@ -1,0 +1,100 @@
+# CI: checks every pull request. Needs no secret and touches no workspace:
+# the semantic models of the apps are bound to placeholder IDs (see
+# scripts/deploy_app.py).
+#
+# environments.yml, the scripts and the pipelines are always checked. The
+# steps of the apps run only once apps/ holds one (apps/<name>/package.json),
+# for each app.
+#
+# Azure Repos ignores the pr trigger below: there, add this pipeline as a
+# Build Validation policy of each branch that deploys (Project settings >
+# Repositories > the repository > Policies > Branch policies). On GitHub
+# repositories built by Azure Pipelines, the pr trigger applies.
+#
+# Create it in Pipelines > New pipeline > Existing Azure Pipelines YAML
+# file, this one.
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - "*"
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  UV_VERSION: 0.13.8
+  UV_CACHE_DIR: $(Pipeline.Workspace)/.uv-cache
+  npm_config_cache: $(Pipeline.Workspace)/.npm
+
+steps:
+  - checkout: self
+
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: "3.13"
+
+  - script: pip install --quiet "uv==$(UV_VERSION)"
+    displayName: Install uv
+
+  - task: Cache@2
+    displayName: Restore the uv cache
+    inputs:
+      key: 'uv | "$(Agent.OS)" | uv.lock'
+      path: $(UV_CACHE_DIR)
+
+  - script: uv sync --locked
+    displayName: Install the scripts
+
+  - script: uv run --no-sync python scripts/environments.py --check
+    displayName: environments.yml
+
+  - script: |
+      uv run --no-sync ruff check scripts tests
+      uv run --no-sync ruff format --check scripts tests
+      uv run --no-sync mypy scripts tests
+      uv run --no-sync pytest -q
+    displayName: Scripts (ruff, mypy, pytest)
+
+  - script: |
+      apps=""
+      for package in apps/*/package.json; do
+        [ -f "$package" ] && apps="$apps $(basename "$(dirname "$package")")"
+      done
+      echo "##vso[task.setvariable variable=APPS]${apps# }"
+      echo "Apps in apps/: ${apps:- none}"
+    displayName: Apps in apps/
+
+  - task: UseNode@1
+    condition: and(succeeded(), ne(variables.APPS, ''))
+    inputs:
+      version: "24.x"
+
+  - task: Cache@2
+    displayName: Restore the npm cache
+    condition: and(succeeded(), ne(variables.APPS, ''))
+    inputs:
+      key: 'npm | "$(Agent.OS)" | apps/*/package-lock.json'
+      path: $(npm_config_cache)
+
+  # src/fabric.generated.ts is gitignored; the tests and the build of an app
+  # import it.
+  - script: |
+      set -e
+      uv run --no-sync python scripts/deploy_app.py --bind-only --placeholder
+      for app in $(APPS); do
+        echo "##[group]$app"
+        cd "apps/$app"
+        npm ci --prefer-offline --no-audit --no-fund
+        # Not blocking: a template may ship with a known lint error.
+        npm run lint || echo "##vso[task.logissue type=warning]$app: npm run lint failed."
+        npx tsc -b
+        npm test
+        npm run build:fabric
+        cd - > /dev/null
+        echo "##[endgroup]"
+      done
+    displayName: Check the apps (lint, types, tests, build)
+    condition: and(succeeded(), ne(variables.APPS, ''))

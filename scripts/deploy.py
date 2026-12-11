@@ -3,9 +3,9 @@ Deploy the items of a Git repository to a workspace, on a Fabric capacity or
 not.
 
 The items are in ``fabric-workspace``, and each environment is a workspace:
-a push to develop deploys to dev, and one to main to prod, from Azure DevOps
-(``azure-pipelines.yml``) or GitHub Actions (``.github/workflows``). Who
-writes the repository tells what a run does:
+a push to main deploys to prod, from Azure DevOps (``azure-pipelines``)
+or GitHub Actions (``.github/workflows``). Who writes the repository tells
+what a run does:
 
 - Power BI Desktop saves a Power BI Project, which holds no ID of a
   workspace. The repository is then the source of every environment, dev
@@ -58,25 +58,27 @@ whose source is a Fabric item by ID; for a Pro workspace, which holds
 semantic models and reports only, any other item; and a model saved as
 model.bim, whose parameters the script does not read.
 
-Each environment is a YAML file of ``environments``, named after it
-(--environment prod reads ``environments/prod.yml``), which gives its
-workspace, the branch that deploys to it, the value set of its variable
-libraries and the parameters of each semantic model there (see
-``environments.py``)::
+Each environment is an entry of ``environments.yml`` (--environment
+prod reads ``environments: prod:``), which gives its workspace, the branch
+that deploys to it, its tenant, the value set of its variable libraries
+and the parameters of each semantic model there (see ``environments.py``)::
 
-    workspace: <workspace>
-    branch: main
-    valueSet: <value set>
-    parameters:
-      Main:
-        Server: "<server>.database.windows.net"
-        Database: "<db>"
+    environments:
+      prod:
+        workspace: <workspace>
+        branch: main
+        tenant: <tenant-id>
+        valueSet: <value set>
+        parameters:
+          Main:
+            Server: "<server>.database.windows.net"
+            Database: "<db>"
 
-The file of the environment connected to Git gives ``gitConnected: true``,
-its workspace and its branch only; one environment at most is. No item is
-deployed to it through the API: a run of its branch updates its workspace
-from Git, as Update in Source control does, so that what reaches the
-branch from outside the workspace, such as a merged pull request, gets
+The environment connected to Git gives ``gitConnected: true``, its
+workspace, its branch and its tenant only; one environment at most is. No
+item is deployed to it through the API: a run of its branch updates its
+workspace from Git, as Update in Source control does, so that what reaches
+the branch from outside the workspace, such as a merged pull request, gets
 there. A workspace on the commit of the branch is left alone, and one with
 changes not committed yet is not updated, as that would discard them: the
 run fails and names them. --plan tells what an update would do, and
@@ -85,9 +87,20 @@ The service principal needs Git credentials of its own on the workspace.
 
 So what
 tells the environments apart is in Git, reviewed like the items, and the
-pipelines only pass their branch: --branch main deploys to the environment
-whose branch is main. --workspace overrides the workspace of the file, for
-a local run.
+pipelines only pass the environment: --environment prod. --branch main
+deploys to the environment whose branch is main, when only one is.
+--workspace overrides the workspace of the file, for a local run.
+
+When the file gives the tenant of the environment, a run whose credentials
+are of another tenant stops before it calls Fabric. The environment
+connected to Git is read with the credentials of the target, so it must be
+in the same tenant: across tenants, the repository has no environment
+connected to Git. A repository with no item deploys nothing and calls
+nothing.
+
+The items of the Fabric Apps of the environment (see deploy_app.py) are
+not the script's: --reconcile does not count them as orphans, and
+--allow-deletions never deletes them.
 
 A variable library is sent as it is: its value sets hold what differs
 between environments, for the items that read it. The value set of the
@@ -162,8 +175,8 @@ from typing import Any
 
 # pyfabricops ships no py.typed marker, so mypy cannot read its types.
 import pyfabricops as pf  # type: ignore[import-untyped]
-from dotenv import load_dotenv
 
+from common import check_same_tenant, check_tenant, load_credentials
 from environments import (
     Environment,
     for_branch,
@@ -191,6 +204,9 @@ ITEM_TYPES = [t for t in pf.DEPLOY_ORDER if t != "DataPipeline"] + [
 WITHOUT_GIT = ("VariableLibrary", "SemanticModel", "Report")
 # What a workspace holds without a capacity, as a Pro workspace.
 ANY_WORKSPACE = ("SemanticModel", "Report")
+# What rayfin up makes in a workspace for a Fabric App: its item, and the
+# database and functions of its backend, which deploy_app.py deploys.
+APP_TYPES = ("AppBackend", "SQLDatabase", "UserDataFunction")
 # What holds data, so that no run deletes it, even as an orphan.
 HOLDS_DATA = (
     "Lakehouse",
@@ -490,11 +506,11 @@ def read_parameters(
     and so does a value for a parameter that is not text, such as a date,
     which the file cannot set.
     """
-    file = environment.file
+    where = environment.where
     given = environment.parameters
     names = {model.name for model in models(items)}
     problems = [
-        f"{file.name}: no semantic model {name} in the repository."
+        f"{where}: no semantic model {name} in the repository."
         for name in sorted(set(given) - names)
     ]
     parameters: Parameters = {}
@@ -504,11 +520,11 @@ def read_parameters(
         not_text = expressions.not_text()
         values = {str(k): str(v) for k, v in given.get(model.name, {}).items()}
         problems += [
-            f"{file.name}: {label(model.key)} has no parameter {name}."
+            f"{where}: {label(model.key)} has no parameter {name}."
             for name in sorted(set(values) - defined - not_text)
         ]
         problems += [
-            f"{file.name}: {label(model.key)} parameter {name} is not text, "
+            f"{where}: {label(model.key)} parameter {name} is not text, "
             "which the file cannot set."
             for name in sorted(set(values) & not_text)
         ]
@@ -528,18 +544,18 @@ def read_value_set(
     before anything is deployed. An environment without one keeps the
     default values; a repository without a library takes none.
     """
-    file = environment.file
+    where = environment.where
     value_set = environment.value_set
     if value_set is None:
         return None
     found = libraries(items)
     if not found:
         raise SystemExit(
-            f"{file.name}: valueSet {value_set}, but the repository has no "
+            f"{where}: valueSet {value_set}, but the repository has no "
             "variable library."
         )
     problems = [
-        f"{file.name}: {label(library.key)} has no value set {value_set}."
+        f"{where}: {label(library.key)} has no value set {value_set}."
         for library in found
         if value_set not in value_sets(library)
     ]
@@ -614,6 +630,27 @@ def orphans(
         key=lambda key: (-order[key[0]], key[1]),
     )
     return deleted, kept
+
+
+def app_items(reconciliation: Any, environment: Environment) -> set[ItemKey]:
+    """
+    The items of the workspace that belong to the Fabric Apps of the
+    environment: the item of each app whose workspace is this one, and,
+    with one, the databases and functions rayfin up makes for them.
+    """
+    names = {
+        app.item
+        for app in environment.apps.values()
+        if app.workspace == environment.workspace
+    }
+    if not names:
+        return set()
+    return {
+        (u.item_type, u.display_name)
+        for u in reconciliation.unmanaged
+        if (u.item_type == "AppBackend" and u.display_name in names)
+        or u.item_type in APP_TYPES[1:]
+    }
 
 
 def delete_orphans(workspace_id: str, orphaned: Sequence[ItemKey]) -> bool:
@@ -853,7 +890,7 @@ def map_connections(
         for reference, found in ((old, source), (new, replacement)):
             if found is None:
                 problems.append(
-                    f"{environment.file.name}: no connection {reference} "
+                    f"{environment.where}: no connection {reference} "
                     "that the service principal may use."
                 )
         if source is not None and replacement is not None:
@@ -921,7 +958,7 @@ def map_connections(
             print(
                 f"{label(mirror.key)} keeps connection {name}, the one of "
                 f"its source in dev, and would replicate it too; {shared}, in "
-                f"connections of {environment.file.name}."
+                f"connections of {environment.where}."
             )
 
 
@@ -1268,14 +1305,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument(
         "--environment",
-        help="The environment to deploy to, such as prod: the file of the "
-        "environments folder of that name gives its workspace, value set, "
+        help="The environment to deploy to, such as prod: its entry of "
+        "environments.yml gives its workspace, tenant, value set, "
         "parameters and the orphans it keeps.",
     )
     target.add_argument(
         "--branch",
-        help="Deploy to the environment this branch deploys to, by the "
-        "branch key of its file, such as main or refs/heads/main.",
+        help="Deploy to the environment this branch deploys to, by its "
+        "branch key, such as main or refs/heads/main, when only one is.",
     )
     parser.add_argument(
         "--workspace",
@@ -1335,15 +1372,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     pf.setup_logging(
         level=args.log_level, include_module=False, include_symbols=False
     )
-    load_dotenv()
-    pf.set_auth_provider("env")
     if args.branch:
         matched = for_branch(args.branch)
-        if matched is None:
-            raise SystemExit(f"No environment has branch {args.branch}.")
-        environment = matched
+        if len(matched) != 1:
+            found = ", ".join(e.name for e in matched) or "none"
+            raise SystemExit(
+                f"Branch {args.branch} deploys to {found}; name one with "
+                "--environment."
+            )
+        environment = matched[0]
     else:
         environment = read_environment(args.environment)
+    connected = git_environment()
+    if not environment.git_connected and not any(
+        Path(args.source).rglob(".platform")
+    ):
+        print(f"{args.source.name} has no item: nothing to deploy.")
+        return 0
+    load_credentials()
+    check_tenant(environment)
+    if connected is not None and not environment.git_connected:
+        check_same_tenant(connected, environment)
+    pf.set_auth_provider("env")
     if environment.git_connected:
         workspace = require_workspace(args.workspace or environment.workspace)
         return update_from_git(
@@ -1352,7 +1402,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             apply=not (args.plan or args.reconcile),
             strict=not args.plan,
         )
-    connected = git_environment()
     print(f"Reading the workspace of {environment.name}...")
     target = require_workspace(args.workspace or environment.workspace)
     source: str | None = None
@@ -1413,8 +1462,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         # pyfabricops reads the items made by hand as unmanaged, though
         # the repository has them: no line, and no difference, for them.
+        # Nor for the items of the Fabric Apps of the environment, which
+        # deploy_app.py deploys.
+        apps = app_items(reconciliation, environment)
         made = {f"UNMANAGED {i.name}.{i.item_type}:" for i in by_hand(items)}
-        keys = {item.key for item in items}
+        made |= {f"UNMANAGED {name}.{item_type}:" for item_type, name in apps}
+        keys = {item.key for item in items} | apps
         unmanaged = [
             u
             for u in reconciliation.unmanaged

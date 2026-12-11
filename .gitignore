@@ -4,6 +4,18 @@
 **/.pbi/cache.abf
 # Credentials of the service principal, for local runs.
 .env
-# The deployment state of a local run (--state-dir).
-.deploy-state/
+# What the scripts and their checks make locally.
+.venv/
 __pycache__/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+# What each app installs, and what deploy_app.py and rayfin write per
+# environment: the bound semantic models, the local settings and secrets
+# of Rayfin, and the record of a local deployment.
+node_modules/
+apps/*/fabric.yaml
+apps/*/src/fabric.generated.ts
+apps/*/rayfin/.env
+apps/*/rayfin/.temp/
+apps/*/rayfin/.deployments.json

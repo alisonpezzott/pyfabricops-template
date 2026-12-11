@@ -1,0 +1,87 @@
+# CI: checks every pull request. Needs no secret and touches no workspace:
+# the semantic models of the apps are bound to placeholder IDs, as
+# `fabric-app-data generate` only writes IDs into the bundle and calls
+# nothing; deploy.yml binds the real ones.
+#
+# environments.yml, the scripts and the pipelines are always checked. The
+# steps of the apps run only once apps/ holds one (apps/<name>/package.json),
+# for each app.
+#
+# No paths filter: "check" is a required status of the branches that
+# deploy, and a workflow skipped by a filter never reports it, which would
+# block a pull request that only changes docs.
+
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the scripts
+        run: uv sync --locked
+
+      - name: environments.yml
+        run: uv run --no-sync python scripts/environments.py --check
+
+      - name: Scripts (ruff, mypy, pytest)
+        run: |
+          uv run --no-sync ruff check scripts tests
+          uv run --no-sync ruff format --check scripts tests
+          uv run --no-sync mypy scripts tests
+          uv run --no-sync pytest -q
+
+      - name: Apps in apps/
+        id: apps
+        run: |
+          apps=""
+          for package in apps/*/package.json; do
+            [ -f "$package" ] && apps="$apps $(basename "$(dirname "$package")")"
+          done
+          echo "list=${apps# }" >> "$GITHUB_OUTPUT"
+          echo "Apps in apps/: ${apps:- none}"
+
+      - uses: actions/setup-node@v5
+        if: steps.apps.outputs.list != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/*/package-lock.json
+
+      # src/fabric.generated.ts is gitignored; the tests and the build of an
+      # app import it.
+      - name: Check the apps (lint, types, tests, build)
+        if: steps.apps.outputs.list != ''
+        env:
+          APPS: ${{ steps.apps.outputs.list }}
+        run: |
+          uv run --no-sync python scripts/deploy_app.py --bind-only --placeholder
+          for app in $APPS; do
+            echo "::group::$app"
+            cd "apps/$app"
+            npm ci --no-audit --no-fund
+            # Not blocking: a template may ship with a known lint error.
+            npm run lint || echo "::warning::$app: npm run lint failed."
+            npx tsc -b
+            npm test
+            npm run build:fabric
+            cd - > /dev/null
+            echo "::endgroup::"
+          done

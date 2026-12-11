@@ -1,0 +1,73 @@
+# Every environment this repository deploys to (see scripts/environments.py).
+# Names: lowercase letters, digits and "-"; each is also the name of an
+# environment of GitHub or Azure DevOps, with the credentials of its
+# service principal. Names and IDs here are placeholders: replace them.
+
+# The Fabric Apps of the repository, one Rayfin project in apps/<name>/
+# each (see apps/README.md). An app is deployed only to the environments
+# that list it below, and only once its folder holds package.json.
+# apps:
+#   sales:
+#     item: Sales App            # the name of its item in each workspace
+
+# What every environment deployed through the API has unless it says
+# otherwise: tenant, valueSet, parameters, connections and keep.
+defaults:
+  # The value set made active in every variable library after a
+  # deployment. Every library must have one of this exact name; remove it
+  # to keep the default values, which are those of dev.
+  valueSet: Production
+
+environments:
+  # The environment Fabric Git integration writes: its workspace is
+  # connected to the develop branch, on the fabric-workspace folder. No run
+  # deploys its items; a run of develop updates it from Git, and deploy.py
+  # reads its items to translate their IDs into those of the others.
+  dev:
+    workspace: workspace-name-or-id-dev
+    branch: develop
+    gitConnected: true
+    # tenant: 00000000-0000-0000-0000-000000000000
+
+  # Production: deployed by deploy.py when main changes.
+  prod:
+    workspace: workspace-name-or-id-prod
+    branch: main
+
+    # The tenant of the workspace. When given, a run whose credentials are
+    # of another tenant stops before it calls Fabric.
+    # tenant: 00000000-0000-0000-0000-000000000000
+
+    # The text parameters of each semantic model, by model and parameter
+    # name. Quote every value: YAML reads 5432 as a number and yes as true.
+    # parameters:
+    #   Sales:
+    #     Server: "<server>.database.windows.net"
+    #     Database: "<database>"
+
+    # The connection of prod in place of each connection of dev, by name or
+    # ID, such as the source of a mirrored database. Use the ID of the one
+    # of dev when dev lives in another tenant.
+    # connections:
+    #   sql-erp-dev: sql-erp-prod
+
+    # The orphans --allow-deletions leaves in the workspace, as regular
+    # expressions matched against the whole display name.
+    # keep:
+    #   - "Sandbox .*"
+
+    # The Fabric Apps of prod, and the semantic models each one reads, by
+    # the alias its code uses: a model of the workspace above, by name or
+    # ID, or { workspace, model } for one of another workspace.
+    # apps:
+    #   sales:
+    #     workspace: workspace-name-or-id-of-the-app   # if not the one above
+    #     semanticModels:
+    #       sales: Sales Model
+
+  # The same solution for another client, in its own tenant, deployed by
+  # the same push to main: one more environment of the same branch.
+  # prod-client-b:
+  #   workspace: workspace-name-or-id-client-b
+  #   branch: main
+  #   tenant: 00000000-0000-0000-0000-000000000000

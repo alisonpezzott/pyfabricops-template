@@ -1,97 +1,190 @@
-# Deploys fabric-workspace/ when a branch of an environment changes: the
-# branch key of each file of environments/ says which branch deploys to it,
-# such as main to prod. The pipeline names no environment of its own: a
-# first job asks scripts/environments.py which environment the branch
-# deploys to, and the deployment runs in the GitHub environment of that
-# name, then binds and refreshes the semantic models (see deploy.py). A push
-# to a branch of no environment runs the first job only, and deploys
-# nothing. The environment connected to Git, dev by default, is updated
-# from Git instead, as Update in Source control does; the service principal
-# needs Git credentials of its own on it (see the README).
+# Deploys the workspace and the Fabric Apps of every environment of a
+# branch, as environments.yml says (see scripts/environments.py).
+#
+# A first job, with no secret, asks scripts/resolve.py what changed since
+# the last run that succeeded on this branch, and in which environments:
+# the workspace (fabric-workspace/), the apps (apps/<name>/) or both. Then
+# one job per environment, in the GitHub environment of the same name,
+# deploys the workspace first and the apps after, as an app reads the
+# semantic models of the workspace. A change to an app installs Node.js
+# and compares no workspace; a change to the workspace installs no Node.js.
+# A branch of no environment deploys nothing, and so does a run where
+# nothing changed. The environment connected to Git, dev by default, is
+# updated from Git instead, as Update in Source control does.
 #
 # Before the first run:
 # - A repository made from this template (Use this template on GitHub).
 #   In the template repository itself, nothing runs.
-# - One GitHub environment (Settings > Environments) per file of
-#   environments/, of the same name, such as "dev" and "prod", each with
-#   the secrets FAB_TENANT_ID, FAB_CLIENT_ID and FAB_CLIENT_SECRET, of a
-#   service principal that is a Contributor of the workspace. Required
-#   reviewers on "prod" make a deployment to prod wait for an approval, and
-#   deployment branches on each may repeat its branch.
-# - A shareable cloud connection to the server and database of each
-#   environment, of which the service principal is a user: each semantic
-#   model is bound to it.
+# - One GitHub environment (Settings > Environments) per environment of
+#   environments.yml deployed by a branch, of the same name, such as "dev"
+#   and "prod", each with the secrets FAB_TENANT_ID, FAB_CLIENT_ID and
+#   FAB_CLIENT_SECRET of its service principal: a Contributor of its
+#   workspaces, and the owner of its apps (the first deployment of an app
+#   makes it the owner). Required reviewers on a production environment
+#   make its deployment wait for an approval, and deployment branches on
+#   each may repeat its branch. Each client of a consultancy is one
+#   environment, with the service principal of its own tenant.
+# - For a workspace: a shareable cloud connection to the server and
+#   database of each environment, of which the service principal is a
+#   user: each semantic model is bound to it.
 #
-# Nothing records the deployment: each run compares the repository with the
-# workspace and sends what differs. To delete the items of the workspace
-# that the repository no longer has, add --allow-deletions to the Deploy
-# step (see deploy.py for what it never deletes).
+# A manual run (Run workflow) deploys what it is asked to, compared with
+# nothing: all, the workspace or the apps of each environment of the
+# branch. force allows schema changes of an app that lose data; review the
+# failed run first.
 
-name: Deploy workspace
+name: Deploy
 
 on:
-  # Any branch: environments/ says which ones deploy.
   push:
     paths:
       - fabric-workspace/**
-      - environments/**
-      - scripts/deploy.py
-      - scripts/environments.py
+      - apps/**
+      - environments.yml
+      - scripts/**
+      - pyproject.toml
+      - uv.lock
+      - .python-version
+      - .github/workflows/deploy.yml
   workflow_dispatch:
+    inputs:
+      components:
+        description: What to deploy to each environment of the branch.
+        type: choice
+        options: [all, workspace, apps]
+        default: all
+      force:
+        description: Allow schema changes of an app that lose data (rayfin up --force).
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  environment:
+  resolve:
     # The template repository itself deploys nothing.
     if: github.repository != 'alisonpezzott/pyfabricops-template'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # To find the last run of this workflow that succeeded.
+      actions: read
     outputs:
-      name: ${{ steps.branch.outputs.name }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      any: ${{ steps.plan.outputs.any }}
     steps:
       - uses: actions/checkout@v5
 
+      # Python 3.13 of the runner's tool cache, as .python-version says, so
+      # that uv downloads none.
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version-file: .python-version
 
-      - name: Install PyYAML
-        run: pip install "pyyaml>=6,<7"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: Environment of the branch
-        id: branch
-        run: |
-          name=$(python scripts/environments.py --branch "$GITHUB_REF_NAME")
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "Branch $GITHUB_REF_NAME deploys to: ${name:-nothing}"
+      - name: What to deploy
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+          COMPONENTS: ${{ inputs.components || 'all' }}
+        run: >
+          uv run --only-group config
+          python scripts/resolve.py --branch "$GITHUB_REF_NAME"
+          --components "$COMPONENTS" $MANUAL
 
   deploy:
-    needs: environment
-    if: needs.environment.outputs.name != ''
+    needs: resolve
+    if: needs.resolve.outputs.any == 'true'
     runs-on: ubuntu-latest
-    environment: ${{ needs.environment.outputs.name }}
-    # One deployment at a time per environment: a second run waits for the
-    # first, as the script itself takes no lock.
+    strategy:
+      # One environment failing leaves the others, such as other clients.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    environment: ${{ matrix.environment }}
+    # One deployment at a time per environment: a second run waits.
     concurrency:
-      group: deploy-${{ needs.environment.outputs.name }}
+      group: deploy-${{ matrix.environment }}
       cancel-in-progress: false
     permissions:
       contents: read
     env:
-      ENVIRONMENT: ${{ needs.environment.outputs.name }}
+      ENVIRONMENT: ${{ matrix.environment }}
+      FAB_TENANT_ID: ${{ secrets.FAB_TENANT_ID }}
+      FAB_CLIENT_ID: ${{ secrets.FAB_CLIENT_ID }}
+      FAB_CLIENT_SECRET: ${{ secrets.FAB_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@v5
 
+      # Python 3.13 of the runner's tool cache, as .python-version says, so
+      # that uv downloads none.
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version-file: .python-version
 
-      - name: Install pyfabricops
-        run: pip install "pyfabricops>=0.12.0,<0.13.0" "pyyaml>=6,<7"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-      - name: Deploy
-        run: python scripts/deploy.py --environment "$ENVIRONMENT"
+      - name: Install the scripts
+        run: uv sync --locked --no-dev
+
+      - name: Deploy the workspace
+        if: matrix.workspace
+        run: uv run --no-sync python scripts/deploy.py --environment "$ENVIRONMENT"
+
+      - uses: actions/setup-node@v5
+        if: matrix.apps != ''
+        with:
+          node-version: 24
+
+      # The node_modules of every app, by their lockfiles: npm ci runs only
+      # when one of them changed, and then for every app, so that the cache
+      # it saves serves any of them.
+      - name: Restore the apps' node_modules
+        if: matrix.apps != ''
+        id: modules
+        uses: actions/cache@v4
+        with:
+          path: apps/*/node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('apps/*/package-lock.json') }}
+
+      - name: Install the apps
+        if: matrix.apps != ''
         env:
-          FAB_TENANT_ID: ${{ secrets.FAB_TENANT_ID }}
-          FAB_CLIENT_ID: ${{ secrets.FAB_CLIENT_ID }}
-          FAB_CLIENT_SECRET: ${{ secrets.FAB_CLIENT_SECRET }}
+          APPS: ${{ matrix.apps }}
+          HIT: ${{ steps.modules.outputs.cache-hit }}
+        run: |
+          if [ "$HIT" = "true" ]; then
+            apps="${APPS//,/ }"
+          else
+            apps=""
+            for lock in apps/*/package-lock.json; do
+              [ -f "$lock" ] && apps="$apps $(basename "$(dirname "$lock")")"
+            done
+          fi
+          for app in $apps; do
+            if [ "$HIT" != "true" ] || [ ! -d "apps/$app/node_modules" ]; then
+              npm ci --prefix "apps/$app" --no-audit --no-fund
+            fi
+          done
+
+      - name: Deploy the apps
+        if: matrix.apps != ''
+        env:
+          APPS: ${{ matrix.apps }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+          # rayfin gets a token in RAYFIN_TOKEN and stores none; this only
+          # keeps it from failing on a runner with no OS keychain.
+          RAYFIN_ENCRYPTION_FALLBACK_ENABLED: "true"
+        run: >
+          uv run --no-sync python scripts/deploy_app.py
+          --environment "$ENVIRONMENT" --apps "$APPS" $FORCE

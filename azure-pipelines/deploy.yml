@@ -1,48 +1,68 @@
-# Deploys fabric-workspace/ when a branch of an environment changes: the
-# branch key of each file of environments/ says which branch deploys to it,
-# such as main to prod. A first stage asks scripts/environments.py which
-# environment the branch deploys to, and only the stage of that environment
-# runs; the others are skipped, and so is every deployment stage on a branch
-# of no environment. The deployment then binds and refreshes the semantic
-# models (see deploy.py). The environment connected to Git, dev by default,
-# is updated from Git instead, as Update in Source control does; the service
-# principal needs Git credentials of its own on it (see the README).
+# Deploys the workspace and the Fabric Apps of every environment of a
+# branch, as environments.yml says (see scripts/environments.py).
+#
+# A first stage, with no secret, asks scripts/resolve.py what changed since
+# the last build of this pipeline that succeeded on this branch, and in
+# which environments: the workspace (fabric-workspace/), the apps
+# (apps/<name>/) or both. Then the stage of each of those environments
+# deploys the workspace first and the apps after, as an app reads the
+# semantic models of the workspace; the stages of the others are skipped.
+# A change to an app installs Node.js and compares no workspace; a change
+# to the workspace installs no Node.js. The environment connected to Git,
+# dev by default, is updated from Git instead, as Update in Source control
+# does.
 #
 # Azure DevOps needs the environment of a deployment job when the pipeline
 # is compiled, before any file is read, so the environments parameter below
-# lists the environments of this repository: the files of environments/,
-# by the same names. To add one, add its file and its name there.
+# lists the environments of environments.yml that a branch deploys to, by
+# the same names; the CI pipeline checks that they match. To add one, such
+# as another client, add it to both.
 #
 # Before the first run:
-# - A variable group "fabric" (Pipelines > Library) with FAB-TENANT-ID,
-#   FAB-CLIENT-ID and FAB-CLIENT-SECRET, this one as a secret, of a service
-#   principal that is a Contributor of every workspace.
+# - One variable group per environment (Pipelines > Library), named
+#   fabric-<environment>, such as fabric-prod, with FAB-TENANT-ID,
+#   FAB-CLIENT-ID and FAB-CLIENT-SECRET, this one as a secret, of its
+#   service principal: a Contributor of its workspaces, and the owner of
+#   its apps (the first deployment of an app makes it the owner). Each
+#   client of a consultancy is one environment, with the service principal
+#   of its own tenant.
 # - One environment (Pipelines > Environments) per name of the parameter,
-#   such as "dev" and "prod", each with an Exclusive Lock check, so that one
-#   deployment runs at a time; "prod" with an approval too.
-# - This pipeline allowed to use the variable group and the environments
+#   each with an Exclusive Lock check, so that one deployment runs at a
+#   time; a production one with an approval too.
+# - This pipeline allowed to use the variable groups and the environments
 #   (Pipeline permissions of each), or a Permit on its first run.
-# - A shareable cloud connection to the server and database of each
-#   environment, of which the service principal is a user: each semantic
-#   model is bound to it.
+# - For a workspace: a shareable cloud connection to the server and
+#   database of each environment, of which the service principal is a
+#   user: each semantic model is bound to it.
 # - The pipeline itself: Pipelines > New pipeline > Existing Azure Pipelines
 #   YAML file, this one.
 #
-# Nothing records the deployment: each run compares the repository with the
-# workspace and sends what differs, so the build service only reads the
-# repository. To delete the items of the workspace that the repository no
-# longer has, add --allow-deletions to the Deploy step (see deploy.py for
-# what it never deletes).
+# A manual run deploys what it is asked to, compared with nothing: all,
+# the workspace or the apps of each environment of the branch. force
+# allows schema changes of an app that lose data; review the failed run
+# first.
 
 parameters:
   - name: environments
-    displayName: The environments of environments/
+    displayName: The environments of environments.yml a branch deploys to
     type: object
     default:
       - dev
       - prod
+  - name: components
+    displayName: What a manual run deploys
+    type: string
+    default: all
+    values:
+      - all
+      - workspace
+      - apps
+  - name: force
+    displayName: Allow schema changes of an app that lose data
+    type: boolean
+    default: false
 
-# Any branch: environments/ says which ones deploy.
+# Any branch: environments.yml says which ones deploy.
 trigger:
   branches:
     include:
@@ -50,9 +70,13 @@ trigger:
   paths:
     include:
       - fabric-workspace
-      - environments
-      - scripts/deploy.py
-      - scripts/environments.py
+      - apps
+      - environments.yml
+      - scripts
+      - pyproject.toml
+      - uv.lock
+      - .python-version
+      - azure-pipelines/deploy.yml
 
 pr: none
 
@@ -60,38 +84,59 @@ pool:
   vmImage: ubuntu-latest
 
 variables:
-  - group: fabric
+  UV_VERSION: 0.13.8
+  UV_CACHE_DIR: $(Pipeline.Workspace)/.uv-cache
+  npm_config_cache: $(Pipeline.Workspace)/.npm
 
 stages:
-  - stage: Environment
-    displayName: Environment of the branch
+  - stage: Resolve
+    displayName: What to deploy
     jobs:
-      - job: Branch
+      - job: Plan
         steps:
+          # The credentials let resolve.py fetch the commit it compares with.
           - checkout: self
+            persistCredentials: true
 
           - task: UsePythonVersion@0
             inputs:
               versionSpec: "3.13"
 
-          - script: pip install "pyyaml>=6,<7"
-            displayName: Install PyYAML
+          - script: pip install --quiet "uv==$(UV_VERSION)"
+            displayName: Install uv
+
+          - task: Cache@2
+            displayName: Restore the uv cache
+            inputs:
+              key: 'uv | "$(Agent.OS)" | uv.lock'
+              path: $(UV_CACHE_DIR)
 
           - script: |
-              name=$(python scripts/environments.py --branch "$(Build.SourceBranch)")
-              echo "##vso[task.setvariable variable=name;isOutput=true]$name"
-              echo "Branch $(Build.SourceBranch) deploys to: ${name:-nothing}"
-            name: Resolve
-            displayName: Environment of the branch
+              manual=""
+              if [ "$(Build.Reason)" = "Manual" ]; then manual="--manual"; fi
+              uv run --only-group config python scripts/resolve.py \
+                --branch "$(Build.SourceBranch)" \
+                --components "${{ parameters.components }}" $manual
+            name: Plan
+            displayName: What to deploy
+            env:
+              # To find the last build of this pipeline that succeeded.
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
   - ${{ each environment in parameters.environments }}:
       - stage: Deploy_${{ replace(environment, '-', '_') }}
         displayName: Deploy to ${{ environment }}
-        dependsOn: Environment
+        dependsOn: Resolve
         condition: >
-          and(succeeded(),
-          eq(dependencies.Environment.outputs['Branch.Resolve.name'],
-          '${{ environment }}'))
+          and(succeeded(), or(
+          eq(dependencies.Resolve.outputs['Plan.Plan.${{ replace(environment, '-', '_') }}_workspace'], 'true'),
+          ne(dependencies.Resolve.outputs['Plan.Plan.${{ replace(environment, '-', '_') }}_apps'], '')))
+        variables:
+          - group: fabric-${{ environment }}
+          - name: WORKSPACE
+            value: $[ stageDependencies.Resolve.Plan.outputs['Plan.${{ replace(environment, '-', '_') }}_workspace'] ]
+          - name: APPS
+            value: $[ stageDependencies.Resolve.Plan.outputs['Plan.${{ replace(environment, '-', '_') }}_apps'] ]
         jobs:
           - deployment: Deploy
             displayName: Deploy to ${{ environment }}
@@ -107,17 +152,59 @@ stages:
                       inputs:
                         versionSpec: "3.13"
 
-                    - script: >
-                        pip install "pyfabricops>=0.12.0,<0.13.0"
-                        "pyyaml>=6,<7"
-                      displayName: Install pyfabricops
+                    - script: pip install --quiet "uv==$(UV_VERSION)"
+                      displayName: Install uv
+
+                    - task: Cache@2
+                      displayName: Restore the uv cache
+                      inputs:
+                        key: 'uv | "$(Agent.OS)" | uv.lock'
+                        path: $(UV_CACHE_DIR)
+
+                    - script: uv sync --locked --no-dev
+                      displayName: Install the scripts
 
                     - script: >
-                        python scripts/deploy.py
+                        uv run --no-sync python scripts/deploy.py
                         --environment ${{ environment }}
-                      displayName: Deploy
+                      displayName: Deploy the workspace
+                      condition: and(succeeded(), eq(variables.WORKSPACE, 'true'))
                       env:
                         # Secret variables reach a script only when mapped.
+                        FAB_TENANT_ID: $(FAB-TENANT-ID)
+                        FAB_CLIENT_ID: $(FAB-CLIENT-ID)
+                        FAB_CLIENT_SECRET: $(FAB-CLIENT-SECRET)
+
+                    - task: UseNode@1
+                      condition: and(succeeded(), ne(variables.APPS, ''))
+                      inputs:
+                        version: "24.x"
+
+                    - task: Cache@2
+                      displayName: Restore the npm cache
+                      condition: and(succeeded(), ne(variables.APPS, ''))
+                      inputs:
+                        key: 'npm | "$(Agent.OS)" | apps/*/package-lock.json'
+                        path: $(npm_config_cache)
+
+                    - script: |
+                        for app in ${APPS//,/ }; do
+                          npm ci --prefix "apps/$app" --prefer-offline --no-audit --no-fund
+                        done
+                      displayName: Install the apps
+                      condition: and(succeeded(), ne(variables.APPS, ''))
+
+                    - script: >
+                        uv run --no-sync python scripts/deploy_app.py
+                        --environment ${{ environment }} --apps "$(APPS)"
+                        ${{ iif(parameters.force, '--force', '') }}
+                      displayName: Deploy the apps
+                      condition: and(succeeded(), ne(variables.APPS, ''))
+                      env:
+                        # rayfin gets a token in RAYFIN_TOKEN and stores
+                        # none; this only keeps it from failing on an agent
+                        # with no OS keychain.
+                        RAYFIN_ENCRYPTION_FALLBACK_ENABLED: "true"
                         FAB_TENANT_ID: $(FAB-TENANT-ID)
                         FAB_CLIENT_ID: $(FAB-CLIENT-ID)
                         FAB_CLIENT_SECRET: $(FAB-CLIENT-SECRET)
