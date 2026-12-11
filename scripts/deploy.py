@@ -3,9 +3,9 @@ Deploy the items of a Git repository to a workspace, on a Fabric capacity or
 not.
 
 The items are in ``fabric-workspace``, and each environment is a workspace:
-a push to develop deploys to dev, and one to main to prod, from Azure DevOps
-(``azure-pipelines.yml``) or GitHub Actions (``.github/workflows``). Who
-writes the repository tells what a run does:
+a push to main deploys to prod, from Azure DevOps (``azure-pipelines``)
+or GitHub Actions (``.github/workflows``). Who writes the repository tells
+what a run does:
 
 - Power BI Desktop saves a Power BI Project, which holds no ID of a
   workspace. The repository is then the source of every environment, dev
@@ -58,36 +58,54 @@ whose source is a Fabric item by ID; for a Pro workspace, which holds
 semantic models and reports only, any other item; and a model saved as
 model.bim, whose parameters the script does not read.
 
-Each environment is a YAML file of ``environments``, named after it
-(--environment prod reads ``environments/prod.yml``), which gives its
-workspace, the branch that deploys to it, the value set of its variable
-libraries and the parameters of each semantic model there (see
-``environments.py``)::
+Each environment is an entry of ``environments.yml`` (--environment
+prod reads ``environments: prod:``), which gives its workspace, the branch
+that deploys to it, its tenant, the value set of its variable libraries
+and the parameters of each semantic model there (see ``environments.py``)::
 
-    workspace: <workspace>
-    branch: main
-    valueSet: <value set>
-    parameters:
-      Main:
-        Server: "<server>.database.windows.net"
-        Database: "<db>"
+    environments:
+      prod:
+        workspace: <workspace>
+        branch: main
+        tenant: <tenant-id>
+        valueSet: <value set>
+        parameters:
+          Main:
+            Server: "<server>.database.windows.net"
+            Database: "<db>"
 
-The file of the environment connected to Git gives ``gitConnected: true``,
-its workspace and its branch only; one environment at most is. No item is
-deployed to it through the API: a run of its branch updates its workspace
-from Git, as Update in Source control does, so that what reaches the
-branch from outside the workspace, such as a merged pull request, gets
+The environment connected to Git gives ``gitConnected: true``, its
+workspace, its branch and its tenant only; one environment at most is. No
+item is deployed to it through the API: a run of its branch updates its
+workspace from Git, as Update in Source control does, so that what reaches
+the branch from outside the workspace, such as a merged pull request, gets
 there. A workspace on the commit of the branch is left alone, and one with
 changes not committed yet is not updated, as that would discard them: the
 run fails and names them. --plan tells what an update would do, and
 --reconcile fails when the workspace is not on the commit of the branch.
-The service principal needs Git credentials of its own on the workspace.
+The service principal needs Git credentials of its own on the workspace:
+scripts/setup_git_credentials.py gives it them, once.
 
 So what
 tells the environments apart is in Git, reviewed like the items, and the
-pipelines only pass their branch: --branch main deploys to the environment
-whose branch is main. --workspace overrides the workspace of the file, for
-a local run.
+pipelines only pass the environment: --environment prod. --branch main
+deploys to the environment whose branch is main, when only one is.
+--workspace overrides the workspace of the file, for a local run.
+
+When the file gives the tenant of the environment, a run whose credentials
+are of another tenant stops before it calls Fabric. The environment
+connected to Git is read with the credentials of the target, so it must be
+in the same tenant: across tenants, the repository has no environment
+connected to Git. A repository with no item deploys nothing and calls
+nothing.
+
+A Fabric App that Fabric Git integration wrote in the repository, with
+its built frontend, is created or updated from that definition, after the
+other items, with the IDs of dev put as the target's, those in its
+frontend too. Fabric makes the database and the functions of its backend.
+The apps of apps/ are deploy_app.py's. Neither the items of a Fabric App
+nor those of its backend count as orphans of --reconcile, and
+--allow-deletions never deletes them.
 
 A variable library is sent as it is: its value sets hold what differs
 between environments, for the items that read it. The value set of the
@@ -148,6 +166,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import re
@@ -155,6 +174,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,8 +182,8 @@ from typing import Any
 
 # pyfabricops ships no py.typed marker, so mypy cannot read its types.
 import pyfabricops as pf  # type: ignore[import-untyped]
-from dotenv import load_dotenv
 
+from common import check_same_tenant, check_tenant, load_credentials
 from environments import (
     Environment,
     for_branch,
@@ -191,6 +211,9 @@ ITEM_TYPES = [t for t in pf.DEPLOY_ORDER if t != "DataPipeline"] + [
 WITHOUT_GIT = ("VariableLibrary", "SemanticModel", "Report")
 # What a workspace holds without a capacity, as a Pro workspace.
 ANY_WORKSPACE = ("SemanticModel", "Report")
+# What a workspace holds of a Fabric App: its item, and the database and
+# functions Fabric makes for its backend.
+APP_TYPES = ("AppBackend", "SQLDatabase", "UserDataFunction")
 # What holds data, so that no run deletes it, even as an orphan.
 HOLDS_DATA = (
     "Lakehouse",
@@ -227,6 +250,8 @@ TEXT_VALUE = re.compile(
     r'"((?:[^"]|"")*)"(?=\s*meta\s*\[\s*IsParameterQuery\s*=\s*true)',
     re.IGNORECASE,
 )
+# The count of unmanaged items in the summary of a reconciliation.
+UNMANAGED = re.compile(r"\b\d+ unmanaged\b")
 # A partition in Direct Lake, in the file of its table.
 DIRECT_LAKE = re.compile(
     r"^\s*mode:\s*directLake\b", re.MULTILINE | re.IGNORECASE
@@ -298,7 +323,112 @@ def direct_lake(model: SourceItem) -> bool:
 
 def by_hand(items: Sequence[SourceItem]) -> list[SourceItem]:
     """The items of a type the script does not deploy, made by hand."""
-    return [item for item in items if item.item_type not in ITEM_TYPES]
+    return [
+        item
+        for item in items
+        if item.item_type not in ITEM_TYPES and item.item_type not in APP_TYPES
+    ]
+
+
+def fabric_apps(items: Sequence[SourceItem]) -> list[SourceItem]:
+    """
+    The Fabric Apps among the items, as Fabric Git integration writes them
+    for a workspace connected to Git, with their built frontend.
+    """
+    return [item for item in items if item.item_type == "AppBackend"]
+
+
+def app_definition(app: SourceItem, ids: Any) -> dict[str, Any]:
+    """
+    The definition of a Fabric App, from its folder in the staging copy.
+
+    The frontend is built once, in dev. It reads its backend at run time,
+    from the rayfin.config.json of the app it is served by, but an ID the
+    code of the app holds, as that of a semantic model, is the one of dev:
+    with ids, the pf.WorkspaceIdMap from dev to the target, the files of
+    static-app.zip are translated too.
+    """
+    parts = []
+    for file in sorted(p for p in app.folder.rglob("*") if p.is_file()):
+        data = file.read_bytes()
+        if ids is not None and file.suffix == ".zip":
+            data = translated_zip(file, ids)
+        parts.append(
+            {
+                "path": file.relative_to(app.folder).as_posix(),
+                "payload": base64.b64encode(data).decode(),
+                "payloadType": "InlineBase64",
+            }
+        )
+    return {"parts": parts}
+
+
+def translated_zip(file: Path, ids: Any) -> bytes:
+    """A zip file, with the IDs of dev in its files put as the target's."""
+    with tempfile.TemporaryDirectory(prefix="app-") as folder:
+        with zipfile.ZipFile(file) as archive:
+            archive.extractall(folder)
+        ids.translate(folder)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(Path(folder).rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(folder).as_posix())
+        return out.getvalue()
+
+
+def deploy_fabric_apps(
+    workspace_id: str, items: Sequence[SourceItem], ids: Any
+) -> bool:
+    """
+    Create or update each Fabric App of the repository from its definition;
+    True when all went well. Fabric makes the database and the functions of
+    its backend with it. It goes after the other items, as it refers to
+    them, such as the semantic model of a connector.
+    """
+    apps = fabric_apps(items)
+    if not apps:
+        return True
+    if ids is not None:
+        ids.reload_target()
+        for app in apps:
+            ids.translate(app.folder)
+    target = list_workspace(workspace_id)
+    ok = True
+    for app in apps:
+        print(f"-- {label(app.key)}...")
+        definition = app_definition(app, ids)
+        existing = target.get(app.key)
+        if existing is None:
+            result = pf.api_request(
+                f"/workspaces/{workspace_id}/items",
+                method="post",
+                payload={
+                    "displayName": app.name,
+                    "type": "AppBackend",
+                    "definition": definition,
+                },
+                support_lro=True,
+                return_result=True,
+            )
+            done = "created"
+        else:
+            result = pf.api_request(
+                f"/workspaces/{workspace_id}/items/{existing['id']}"
+                "/updateDefinition",
+                method="post",
+                payload={"definition": definition},
+                params={"updateMetadata": True},
+                support_lro=True,
+                return_result=True,
+            )
+            done = "updated"
+        if result.success:
+            print(f"{label(app.key)}: {done}.")
+        else:
+            print(f"{label(app.key)}: {result.error}")
+            ok = False
+    return ok
 
 
 def unsupported(
@@ -490,11 +620,11 @@ def read_parameters(
     and so does a value for a parameter that is not text, such as a date,
     which the file cannot set.
     """
-    file = environment.file
+    where = environment.where
     given = environment.parameters
     names = {model.name for model in models(items)}
     problems = [
-        f"{file.name}: no semantic model {name} in the repository."
+        f"{where}: no semantic model {name} in the repository."
         for name in sorted(set(given) - names)
     ]
     parameters: Parameters = {}
@@ -504,11 +634,11 @@ def read_parameters(
         not_text = expressions.not_text()
         values = {str(k): str(v) for k, v in given.get(model.name, {}).items()}
         problems += [
-            f"{file.name}: {label(model.key)} has no parameter {name}."
+            f"{where}: {label(model.key)} has no parameter {name}."
             for name in sorted(set(values) - defined - not_text)
         ]
         problems += [
-            f"{file.name}: {label(model.key)} parameter {name} is not text, "
+            f"{where}: {label(model.key)} parameter {name} is not text, "
             "which the file cannot set."
             for name in sorted(set(values) & not_text)
         ]
@@ -528,18 +658,18 @@ def read_value_set(
     before anything is deployed. An environment without one keeps the
     default values; a repository without a library takes none.
     """
-    file = environment.file
+    where = environment.where
     value_set = environment.value_set
     if value_set is None:
         return None
     found = libraries(items)
     if not found:
         raise SystemExit(
-            f"{file.name}: valueSet {value_set}, but the repository has no "
+            f"{where}: valueSet {value_set}, but the repository has no "
             "variable library."
         )
     problems = [
-        f"{file.name}: {label(library.key)} has no value set {value_set}."
+        f"{where}: {label(library.key)} has no value set {value_set}."
         for library in found
         if value_set not in value_sets(library)
     ]
@@ -614,6 +744,32 @@ def orphans(
         key=lambda key: (-order[key[0]], key[1]),
     )
     return deleted, kept
+
+
+def app_items(
+    reconciliation: Any,
+    environment: Environment,
+    items: Sequence[SourceItem],
+) -> set[ItemKey]:
+    """
+    The items of the workspace that belong to Fabric Apps: the item of each
+    app of the environment whose workspace is this one, and of each app of
+    the repository, and, with one, the databases and functions rayfin up
+    makes for them.
+    """
+    names = {
+        app.item
+        for app in environment.apps.values()
+        if app.workspace == environment.workspace
+    } | {item.name for item in fabric_apps(items)}
+    if not names:
+        return set()
+    return {
+        (u.item_type, u.display_name)
+        for u in reconciliation.unmanaged
+        if (u.item_type == "AppBackend" and u.display_name in names)
+        or u.item_type in APP_TYPES[1:]
+    }
 
 
 def delete_orphans(workspace_id: str, orphaned: Sequence[ItemKey]) -> bool:
@@ -853,7 +1009,7 @@ def map_connections(
         for reference, found in ((old, source), (new, replacement)):
             if found is None:
                 problems.append(
-                    f"{environment.file.name}: no connection {reference} "
+                    f"{environment.where}: no connection {reference} "
                     "that the service principal may use."
                 )
         if source is not None and replacement is not None:
@@ -921,7 +1077,7 @@ def map_connections(
             print(
                 f"{label(mirror.key)} keeps connection {name}, the one of "
                 f"its source in dev, and would replicate it too; {shared}, in "
-                f"connections of {environment.file.name}."
+                f"connections of {environment.where}."
             )
 
 
@@ -1019,7 +1175,8 @@ def update_from_git(
         print(
             f"{environment}: could not read its Git status: {result.error}. "
             "The service principal needs Git credentials of its own on the "
-            "workspace (see the README)."
+            "workspace: run scripts/setup_git_credentials.py once, with its "
+            "credentials (see the README)."
         )
         return 1
     status = result.data or {}
@@ -1062,6 +1219,16 @@ def update_from_git(
     )
     if not updated.success:
         print(f"{environment}: the update from Git failed: {updated.error}")
+        if "Build permission" in str(updated.error):
+            print(
+                "Fabric does not update a Fabric App whose connectors read "
+                "semantic models from Git as a service principal, even one "
+                "with Build on them. When the app came from "
+                "scripts/export_apps.py, the workspace has it already: "
+                f"select Update all in Source control of {environment}, "
+                "as a user with Build on those models, such as the owner "
+                "of the app, and run this again."
+            )
         return 1
     print(f"{environment} is updated to commit {str(remote)[:12]}.")
     return 0
@@ -1268,14 +1435,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument(
         "--environment",
-        help="The environment to deploy to, such as prod: the file of the "
-        "environments folder of that name gives its workspace, value set, "
+        help="The environment to deploy to, such as prod: its entry of "
+        "environments.yml gives its workspace, tenant, value set, "
         "parameters and the orphans it keeps.",
     )
     target.add_argument(
         "--branch",
-        help="Deploy to the environment this branch deploys to, by the "
-        "branch key of its file, such as main or refs/heads/main.",
+        help="Deploy to the environment this branch deploys to, by its "
+        "branch key, such as main or refs/heads/main, when only one is.",
     )
     parser.add_argument(
         "--workspace",
@@ -1335,15 +1502,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     pf.setup_logging(
         level=args.log_level, include_module=False, include_symbols=False
     )
-    load_dotenv()
-    pf.set_auth_provider("env")
     if args.branch:
         matched = for_branch(args.branch)
-        if matched is None:
-            raise SystemExit(f"No environment has branch {args.branch}.")
-        environment = matched
+        if len(matched) != 1:
+            found = ", ".join(e.name for e in matched) or "none"
+            raise SystemExit(
+                f"Branch {args.branch} deploys to {found}; name one with "
+                "--environment."
+            )
+        environment = matched[0]
     else:
         environment = read_environment(args.environment)
+    connected = git_environment()
+    if not environment.git_connected and not any(
+        Path(args.source).rglob(".platform")
+    ):
+        print(f"{args.source.name} has no item: nothing to deploy.")
+        return 0
+    load_credentials()
+    check_tenant(environment)
+    if connected is not None and not environment.git_connected:
+        check_same_tenant(connected, environment)
+    pf.set_auth_provider("env")
     if environment.git_connected:
         workspace = require_workspace(args.workspace or environment.workspace)
         return update_from_git(
@@ -1352,7 +1532,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             apply=not (args.plan or args.reconcile),
             strict=not args.plan,
         )
-    connected = git_environment()
     print(f"Reading the workspace of {environment.name}...")
     target = require_workspace(args.workspace or environment.workspace)
     source: str | None = None
@@ -1413,19 +1592,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         # pyfabricops reads the items made by hand as unmanaged, though
         # the repository has them: no line, and no difference, for them.
+        # Nor for the items of the Fabric Apps, which go apart.
+        apps = app_items(reconciliation, environment, items)
         made = {f"UNMANAGED {i.name}.{i.item_type}:" for i in by_hand(items)}
-        keys = {item.key for item in items}
+        made |= {f"UNMANAGED {name}.{item_type}:" for item_type, name in apps}
+        keys = {item.key for item in items} | apps
         unmanaged = [
             u
             for u in reconciliation.unmanaged
             if (u.item_type, u.display_name) not in keys
         ]
         print("== Reconciliation")
+        # The count of pyfabricops has the items it reads as unmanaged.
         print(
-            "\n".join(
-                line
-                for line in reconciliation.describe().splitlines()
-                if not line.startswith(tuple(made))
+            UNMANAGED.sub(
+                f"{len(unmanaged)} unmanaged",
+                "\n".join(
+                    line
+                    for line in reconciliation.describe().splitlines()
+                    if not line.startswith(tuple(made))
+                ),
             )
         )
         deleted, kept = orphans(reconciliation, managed, environment)
@@ -1443,6 +1629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok and in_place else 1
 
         for item in items:
+            if item.item_type in APP_TYPES:
+                continue
             found = (
                 ids.references(item.key, item.folder).missing
                 if ids is not None
@@ -1454,6 +1642,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         verb = "deletes" if args.allow_deletions else "would delete"
         for key in deleted:
             print(f"{label(key)}: an orphan --allow-deletions {verb}.")
+        for item in fabric_apps(items):
+            print(
+                f"{label(item.key)}: a Fabric App, created or updated from "
+                "its definition after the other items."
+            )
         if args.plan:
             return 0
 
@@ -1495,6 +1688,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target, items, start=True
             ):
                 return 1
+        if not deploy_fabric_apps(target, items, ids):
+            return 1
         if args.allow_deletions and not delete_orphans(target, deleted):
             return 1
         published = publish_data_agents(target, results)

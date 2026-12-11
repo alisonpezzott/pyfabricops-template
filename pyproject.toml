@@ -1,0 +1,57 @@
+# The scripts of the pipelines, not a package: uv installs their
+# dependencies from uv.lock, so every run gets the same versions.
+[project]
+name = "fabric-deploy"
+version = "0.0.0"
+description = "Deploys a Fabric or Power BI workspace and its Fabric Apps."
+requires-python = ">=3.13"
+dependencies = [
+    "pyfabricops>=0.12.0,<0.13.0",
+    "python-dotenv>=1,<2",
+    "pyyaml>=6,<7",
+    "requests>=2.32,<3",
+]
+
+[dependency-groups]
+# What the first job of a pipeline needs to read environments.yml.
+config = ["pyyaml>=6,<7"]
+# The tests of tests/: the CI runs them, and a deploy those of
+# tests/post_deploy/.
+test = ["pytest>=8"]
+# The checks of the scripts themselves (see scripts/tests/).
+dev = [
+    { include-group = "test" },
+    "mypy>=1.15",
+    "ruff>=0.11",
+    "types-pyyaml",
+    "types-requests",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 79
+target-version = "py313"
+# Fabric items and Fabric Apps follow their own conventions.
+extend-exclude = ["fabric-workspace", "apps"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["common", "deploy", "deploy_app", "environments", "export_apps", "resolve", "setup_git_credentials"]
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+mypy_path = "scripts"
+explicit_package_bases = true
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]
+# tests/ holds the tests of the repository, scripts/tests/ those of the
+# scripts. tests/post_deploy/ runs only after a deploy, against the
+# workspace, so a bare pytest leaves it out.
+testpaths = ["tests", "scripts/tests"]
+norecursedirs = [".*", "__pycache__", "node_modules", "post_deploy"]

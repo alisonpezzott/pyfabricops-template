@@ -1,47 +1,69 @@
-# Deploy a Fabric workspace with pyfabricops
+# Deploy a Fabric workspace and its Fabric Apps with pyfabricops
 
-A template repository: the script and the pipelines that deploy the items of
-a Fabric workspace, with [pyfabricops](https://github.com/alisonpezzott/pyfabricops),
-to one workspace per environment. Each environment is a YAML file that
-names its workspace and the branch that deploys to it: by default, `dev`
-from `develop` and `prod` from `main`. Make a repository from it, fill in
-the environment files, and put the items in `fabric-workspace/`.
+A template repository: the scripts and the pipelines that deploy the items
+of a Fabric or Power BI workspace, with
+[pyfabricops](https://github.com/alisonpezzott/pyfabricops), and the
+[Fabric Apps](https://learn.microsoft.com/fabric/apps/overview) that read
+them, with the Rayfin CLI, to one workspace per environment.
+`environments.yml` names each environment, its workspace, its tenant and
+the branch that deploys to it: by default, `dev` from `develop` and `prod`
+from `main`. Make a repository from it, fill in `environments.yml`, put
+the items in `fabric-workspace/` and the apps in `apps/`.
 
-The repository can be written in two ways, and the script tells them apart
-by the environment files:
+One repository serves:
+
+| Case | How |
+| :--- | :--- |
+| A workspace on a **Fabric capacity** | every item type pyfabricops deploys |
+| A **Power BI Pro** workspace, without a capacity | semantic models and reports; the environments may mix Pro and capacity |
+| **Fabric Apps** | one Rayfin project per folder of `apps/`, deployed after the workspace |
+| **One tenant** | one service principal per environment, or one for all |
+| **Several tenants** | dev in one tenant and prod in another, or the same solution for each client of a consultancy: one environment per client, each with the service principal of its tenant, all deployed by the same branch |
+
+The workspace can be written in two ways, and the script tells them apart
+by `environments.yml`:
 
 - **dev connected to Git** (the default of this template). Fabric Git
   integration syncs the dev workspace with `fabric-workspace/`. A run of
   `develop` only updates dev from Git; no item is deployed to it through
   the API. The items hold the IDs of dev, so for prod the script maps each
   dev ID to the ID of the same item in prod before sending it. Every item
-  type pyfabricops deploys can go this way.
+  type pyfabricops deploys can go this way, within one tenant.
 - **No workspace connected to Git.** Power BI Desktop saves a Power BI
   Project, which holds no workspace IDs, and the repository is the source of
-  every environment, dev included. Only variable libraries, semantic models
-  and reports go this way.
+  every environment, dev included, in any tenant. Only variable libraries,
+  semantic models and reports go this way.
 
-Either way, a workspace may be on a Fabric capacity or a Pro workspace,
-without one, and the environments may mix them. Nothing records what a run
-deployed: each run compares the repository with the workspace and sends
-what differs.
+Nothing records what a run deployed: each run compares the repository with
+the workspace and sends what differs. A run deploys only what changed since
+the last run that succeeded: a change to an app installs Node.js and
+compares no workspace, and a change to the workspace installs no Node.js.
 
 ```text
 .
+├── environments.yml                  every environment: workspace, branch, tenant, apps
 ├── fabric-workspace/                 the items: Git folder of dev, or a Power BI Project
-├── environments/dev.yml              dev: its workspace and branch, connected to Git
-├── environments/prod.yml             prod: its workspace, branch, value set and connections
-├── scripts/deploy.py                 deploys, plans, reconciles; updates dev from Git
-├── scripts/environments.py           reads environments/, tells the environment of a branch
-├── azure-pipelines/deploy.yml        Azure DevOps: runs when a branch of an environment changes
-├── .github/workflows/deploy.yml      GitHub Actions: runs when a branch of an environment changes
+├── apps/<name>/                      one Fabric App (a Rayfin project) per folder
+├── scripts/deploy.py                 deploys the workspace, plans, reconciles; updates dev from Git
+├── scripts/deploy_app.py             binds the semantic models of each app, rayfin up, checks
+├── scripts/environments.py           reads environments.yml, tells the environments of a branch
+├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
+├── scripts/common.py                 credentials, tenant check, logs without secrets
+├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
+├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
+├── scripts/tests/                    the tests of the scripts, for the template
+├── tests/                            your tests: of the files, and of the workspace after a deploy
+├── pyproject.toml, uv.lock           the Python dependencies, installed by uv
+├── azure-pipelines/{ci,deploy}.yml   Azure DevOps: pull request checks, deployment
+├── .github/workflows/{ci,deploy}.yml GitHub Actions: pull request checks, deployment
+├── .github/workflows/template-quality.yml  checks the scripts, in the template only
 └── .env.example                      the credentials, for local runs
 ```
 
-| Environment | File | Branch | Who writes the workspace |
-| :--- | :--- | :--- | :--- |
-| `dev` | `environments/dev.yml` | `develop` | Fabric Git integration, updated from Git by the pipeline |
-| `prod` | `environments/prod.yml` | `main` | `scripts/deploy.py` |
+| Environment | Branch | Who writes the workspace |
+| :--- | :--- | :--- |
+| `dev` | `develop` | Fabric Git integration, updated from Git by the pipeline |
+| `prod` | `main` | `scripts/deploy.py`, then `scripts/deploy_app.py` |
 
 ## Set up a new repository
 
@@ -52,26 +74,51 @@ what differs.
      of this repository, then create `develop` from `main`. Importing a
      private repository asks for a personal access token with read access
      to it.
-2. **Fill in the environment files.** Replace `workspace-name-or-id-dev` and
-   `workspace-name-or-id-prod` with the name or ID of each workspace. Keep
-   `gitConnected: true` in `dev.yml`. In `prod.yml`, keep `valueSet` only
-   if the workspace will have a variable library with a value set of that
-   exact name; otherwise remove it (see [The environments](#the-environments)).
+2. **Fill in `environments.yml`.** Replace `workspace-name-or-id-dev` and
+   `workspace-name-or-id-prod` with the name or ID of each workspace, and
+   give each environment its `tenant`. Keep `gitConnected: true` on dev.
+   Uncomment `valueSet` in `defaults` only if the workspace has a variable
+   library with a value set of that exact name (see
+   [The environments](#the-environments)).
 3. **Connect dev to Git** (Workspace settings > Git integration) on
    `develop`, with `fabric-workspace` as the Git folder.
 4. **Commit the items of dev** from **Source control** in the workspace.
    Fabric writes one folder per item into `fabric-workspace/`.
 5. **Give the service principal Git credentials on dev**, so that a run
-   of `develop` can update it from Git (see
-   [The environment connected to Git](#the-environment-connected-to-git)).
-6. **Prepare the credentials and connections** listed in
+   of `develop` can update it from Git:
+   `uv run python scripts/setup_git_credentials.py` (see
+   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
+6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
+   [Fabric Apps](#fabric-apps)).
+7. **Prepare the credentials and connections** listed in
    [Before you start](#before-you-start).
-7. **Create the pipeline** of [Deploy from CI](#deploy-from-ci).
-8. **Check the first deployment** before running it:
-   `python scripts/deploy.py --environment prod --plan`.
+8. **Create the pipelines** of [Deploy from CI](#deploy-from-ci).
+9. **Check the first deployment** before running it:
+   `uv run python scripts/deploy.py --environment prod --plan`.
+
+### What to keep
+
+A new repository needs only what it uses. Always keep `environments.yml`,
+`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`,
+`fabric-workspace/`, `scripts/environments.py`, `common.py`, `resolve.py`
+and `deploy.py`, and the pipelines of one platform. The rest can go:
+
+| Delete | When |
+| :--- | :--- |
+| `azure-pipelines/` or `.github/` | the platform you do not use |
+| `.github/workflows/template-quality.yml`, `scripts/tests/` | always: they check the scripts in the template, and do nothing elsewhere |
+| `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
+| `scripts/export_apps.py` | no app from the workspace connected to Git |
+| `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
+| `tests/` | you write no test; the CI and the deploy skip it while it holds none |
+
+Keep `scripts/tests/` and `template-quality.yml`, without its condition on
+the repository, if you change the scripts and want them checked.
 
 `fabric-workspace/README.md` only keeps the folder in Git while it has no
-items. Fabric Git integration ignores it, and so does the script.
+items. Fabric Git integration ignores it, and so does the script. A
+repository with no item in `fabric-workspace/` deploys no workspace, and
+one with no `apps/<name>/package.json` deploys no app.
 
 ## What can go in `fabric-workspace/`
 
@@ -101,9 +148,9 @@ The script stops before it deploys anything when the repository has:
 A mirrored database is deployed before the lakehouses, whose shortcuts may
 point to its tables, and each environment needs a source of its own: a
 source database feeds one mirrored database only, so prod mirrors another
-database, on another server or under another name. `connections` in the
-file of the environment gives the connection to it in place of the one of
-dev (see [The environments](#the-environments)); the run says when a
+database, on another server or under another name. `connections` of the
+environment in `environments.yml` gives the connection to it in place of
+the one of dev (see [The environments](#the-environments)); the run says when a
 mirrored database is left on the connection of dev, or when the connection
 of the environment reaches the same server and database as the one of dev.
 
@@ -135,67 +182,137 @@ missing permission.
    pipeline deploys to prod.
 
 Never edit or publish to prod by hand: the next deployment overwrites it.
-`python scripts/deploy.py --environment prod --reconcile` tells, at any
-time, whether prod still matches `main`.
+`uv run python scripts/deploy.py --environment prod --reconcile` tells, at
+any time, whether prod still matches `main`.
 
 ## The environments
 
-Everything that tells dev from prod is in `environments/<env>.yml`, in Git
-and reviewed in pull requests like the items. One file per environment, so
-that a change to prod is a change to `prod.yml` alone, and a `CODEOWNERS`
-entry on it can ask the right people to review it. The file name is the
-environment name: the one passed to `--environment`, and the name of the
-environment in GitHub or Azure DevOps. Use lowercase letters, digits and
-`-`. The files are YAML, so they hold comments too.
-
-The pipeline names no environment: it passes its branch, and the file
-whose `branch` matches says where it deploys.
-
-The environment connected to Git gives its workspace and its branch, and
-nothing else. At most one environment may be connected:
+Everything that tells the environments apart is in `environments.yml`, in
+Git and reviewed in pull requests like the items, side by side, so that a
+reviewer sees in one diff what differs between dev and prod. An
+environment's name is the one passed to `--environment`, and the name of
+the environment in GitHub or Azure DevOps. Use lowercase letters, digits
+and `-`. `uv run python scripts/environments.py --check` validates the file.
 
 ```yaml
-workspace: workspace-name-or-id-dev
-branch: develop
-gitConnected: true
+apps:                           # the Fabric Apps, by folder of apps/
+  sales:
+    item: Sales App
+
+defaults:                       # what every environment deployed through
+  valueSet: Production          # the API has, unless it says otherwise
+
+environments:
+  dev:
+    workspace: workspace-name-or-id-dev
+    branch: develop
+    gitConnected: true
+    tenant: <tenant-id>
+  prod:
+    workspace: workspace-name-or-id-prod
+    branch: main
+    tenant: <tenant-id>
+    parameters:
+      <model name>:
+        <parameter name>: "<value in prod>"
+    connections:
+      <connection of dev>: <connection of prod>
+    keep:
+      - "Sandbox .*"
+    apps:
+      sales:
+        semanticModels:
+          sales: Sales Model
 ```
 
-Every other environment gives its workspace, its branch and, optionally,
-the value set of its variable libraries, the parameters of its semantic
-models, the connections that replace those of dev and the orphans to keep:
-
-```yaml
-workspace: workspace-name-or-id-prod
-branch: main
-valueSet: Production
-parameters:
-  <model name>:
-    <parameter name>: "<value in prod>"
-connections:
-  <connection of dev>: <connection of prod>
-keep:
-  - "Sandbox .*"
-```
+The pipelines name no environment: they pass their branch, and every
+environment whose `branch` matches is deployed, each in its own job, with
+its own credentials and approvals.
 
 | Key | What it does |
 | :--- | :--- |
 | `workspace` | The workspace to deploy to, by name or ID. `--workspace` overrides it for a local run. |
-| `branch` | The branch that deploys to it, by name or as a glob such as `release/*`. No branch may deploy to two environments. Without it, the environment is deployed only with `--environment`. |
-| `gitConnected` | `true` for the environment Fabric Git integration writes. No item is deployed to it through the API: a run of its branch updates it from Git, and the runs of the other environments read its items to translate their IDs. |
+| `branch` | The branch that deploys to it, by name or as a glob such as `release/*`, or a list of them. Several environments may have the same branch: a push deploys to all of them. Without it, the environment is deployed only with `--environment`. |
+| `tenant` | The ID of the tenant of the workspace. A run whose credentials are of another tenant stops before it calls Fabric, so that the credentials of one client never reach the workspace of another one, whose name may be the same. Optional, and recommended as soon as there is more than one tenant. |
+| `gitConnected` | `true` for the environment Fabric Git integration writes. No item is deployed to it through the API: a run of its branch updates it from Git, and the runs of the other environments read its items to translate their IDs. It gives no `valueSet`, `parameters`, `connections` nor `keep`. |
 | `valueSet` | The value set made active in every variable library after the deployment. Every library must have it, with this exact name, and the run stops when the repository has no variable library. Without it, the libraries keep their default values, which are those of dev. |
 | `parameters` | The text parameters of each semantic model, by model and parameter name. Quote every value, and any name YAML could read otherwise: YAML reads `5432` as a number and `yes` or `on` as true, and the run stops on a name or a value that is not text. A parameter left out keeps the value of the repository, the one of dev, and the run says which; so does a parameter that is not text, such as a date, which the file cannot set. A model or parameter the repository does not have stops the run, so a misspelled name never goes unnoticed. |
 | `connections` | The connection of this environment in place of each connection of dev, both by name or by ID; the ID of the one of dev is in the items, such as `mirroring.json` of a mirrored database. Every ID of the one of dev in the items becomes the ID of the other, as the source of a mirrored database, the connection of a shortcut or of a copy activity. A mirrored database also gets the database its new connection names. The service principal must be a user of both: a name it cannot see stops the run, and an ID it cannot see leaves the database of a mirrored database as it is, which the run says. Prefer names. |
 | `keep` | The names of the items `--allow-deletions` leaves in the workspace although the repository does not have them, as regular expressions matched against the whole display name, such as `"Sandbox .*"`. Escape `.`, `(` and the other special characters of a literal name. |
+| `apps` | The Fabric Apps of the environment, by folder of `apps/`, each with the semantic models it reads (see [Fabric Apps](#fabric-apps)). |
+
+`defaults` gives `tenant`, `valueSet`, `parameters`, `connections` or
+`keep` to every environment that does not give its own; an environment
+connected to Git takes only its `tenant`.
 
 Whether the workspace is on a capacity is not in the file: the script reads
 it from Fabric.
 
-To add an environment, such as `test` from `release/*`, add
-`environments/test.yml` with `branch: release/*`, and the environment
-`test` in GitHub or Azure DevOps. GitHub Actions needs nothing else; in
-Azure DevOps, add `test` to the `environments` parameter of
-`azure-pipelines/deploy.yml`, which must know its environments before it
-reads any file.
+To add an environment, such as `test` from `release/*`, add it under
+`environments:` with `branch: release/*`, and the environment `test` in
+GitHub or Azure DevOps. GitHub Actions needs nothing else; in Azure DevOps,
+add `test` to the `environments` parameter of `azure-pipelines/deploy.yml`,
+which must know its environments before it reads any file, and a variable
+group `fabric-test`. The CI checks that the parameter lists every
+environment of a branch.
+
+## Several tenants
+
+Each environment has its own credentials, so each one may live in its own
+tenant:
+
+- **The same solution for several clients.** One environment per client,
+  all with `branch: main` and each with its `tenant`. A push to `main`
+  deploys to every client in parallel, each with the service principal of
+  its tenant and its own approvals; one failing leaves the others.
+
+  ```yaml
+  environments:
+    prod-client-a:
+      workspace: Sales
+      branch: main
+      tenant: <tenant-of-client-a>
+    prod-client-b:
+      workspace: Sales
+      branch: main
+      tenant: <tenant-of-client-b>
+  ```
+
+- **dev in one tenant, prod in another.** The items must then hold no ID
+  of dev: the repository has no environment connected to Git, and Power BI
+  Desktop writes it. With dev connected to Git, the run translates the IDs
+  of dev by reading the dev workspace with the credentials of prod, which
+  another tenant refuses: when both environments give their `tenant` and
+  they differ, the run says so and stops before anything is sent. The
+  connections of `connections` are then given by the ID of the one of dev,
+  which the service principal of prod cannot see by name.
+
+Workspace names, tenant IDs and connection names in `environments.yml` are
+the data of a client: keep the repository of a client private, and never
+paste them in an issue, a chat or a public log. The scripts print no ID.
+
+## Migrating from an earlier setup
+
+From an earlier copy of this template or from `fabric-apps-cicd`. Before
+`environments.yml`, each environment was a file of `environments/`. The
+scripts stop while that folder holds a `.yml` file. To move:
+
+1. Put the content of each `environments/<name>.yml` under
+   `environments: <name>:` in `environments.yml`, indented once.
+2. Move what every environment but dev repeats, such as `valueSet`, to
+   `defaults`, if you like.
+3. Delete `environments/`.
+4. In Azure DevOps, rename the variable group `fabric` to `fabric-<name>`,
+   one per environment (or make one per environment with the same values).
+5. From `fabric-apps-cicd`: move `app/` to `apps/<name>/`, and `item` and
+   `semanticModels` of each environment file under `apps: <name>:` of its
+   environment, with `apps: { <name>: { item: ... } }` at the top. Its
+   pipelines and `scripts/` give way to those of this template, and
+   `scripts/requirements.txt` to `pyproject.toml` and `uv.lock`; on GitHub,
+   the secrets move to the GitHub environment of each environment.
+6. From an earlier copy of this template: the tests of the scripts moved
+   from `tests/` to `scripts/tests/`, and `ci` no longer runs ruff and
+   mypy on them; `tests/` is yours (see [Tests](#tests)).
 
 ## The environment connected to Git
 
@@ -220,34 +337,42 @@ workspace is not on the commit of its branch, or has changes not committed.
 ### Git credentials of the service principal
 
 The service principal calls the Git API as itself, so it needs Git
-credentials of its own on the dev workspace. Being a user of a source
-control connection is not enough: its credentials must point at it. Set it
-up once:
+credentials of its own on the dev workspace: Fabric keeps them per identity
+and per workspace, and the connection of the workspace to Git, made by
+whoever connected it, is not the service principal's. Set them up once:
 
-1. Create a source control connection to the repository in **Manage
-   connections and gateways**: for GitHub, of type GitHub with a
-   fine-grained token that can read and write the contents of the
-   repository; for Azure DevOps, of type Azure DevOps source control.
-   Make the service principal a user of it.
-2. As the service principal, with the `.env` of [Run it](#run-it), point
-   its Git credentials on the dev workspace at that connection:
+1. Have a source control connection to the repository in **Manage
+   connections and gateways**: for Azure DevOps, of type Azure DevOps
+   source control; for GitHub, of type GitHub with a fine-grained token
+   that can read and write the contents of the repository. Make the
+   service principal a user of it. When the connection takes its
+   credentials from Azure Key Vault, give the service principal access to
+   that Azure Key Vault reference and to the secrets of the key vault
+   (such as Key Vault Secrets User) too.
+2. With the `.env` of the service principal of the pipeline of dev (the
+   secrets of the `dev` environment, or the `fabric-dev` variable group):
 
-   ```python
-   import pyfabricops as pf
-   from dotenv import load_dotenv
-
-   load_dotenv()
-   pf.set_auth_provider("env")
-   pf.update_my_git_connection(
-       "<dev workspace>",
-       request_body_type="UpdateGitCredentialsToConfiguredConnectionRequest",
-       connection_id="<connection id>",
-   )
+   ```bash
+   uv run python scripts/setup_git_credentials.py
    ```
 
+   It finds the connection that points at the repository of the workspace
+   (or takes `--connection <name or ID>`), points the credentials of the
+   service principal at it, and reads the Git status back with them.
+   `--check` only tells whether they work.
+
 Until then, a run of `develop` fails with `GitCredentialsNotConfigured` and
-a pointer here. The setting belongs to one service principal on one
-workspace, and Fabric keeps it. Set it up again when:
+a pointer here. The script names the errors it knows and what to do:
+
+| Error | Cause |
+| :--- | :--- |
+| `GitCredentialsNotConfigured` | The service principal has no Git credentials on the workspace yet. |
+| `DMTS_UserIsNotAllowedToAccessAzureKeyVaultConnectionErrorCode` | The connection takes its credentials from Azure Key Vault, which the service principal may not read. |
+| `ConnectionNotFound` | The service principal is not a user of the connection. |
+| `InsufficientPrivileges` | The service principal may not change the Git settings of the workspace. |
+
+The setting belongs to one service principal on one workspace, and Fabric
+keeps it. Run the script again when:
 
 - a repository made from this template has a dev workspace of its own;
 - the pipeline uses another service principal;
@@ -338,7 +463,9 @@ Some orphans are never deleted, with or without the option:
 
 - **Items that hold data:** lakehouses, warehouses, mirrored databases,
   eventhouses and KQL databases. Delete them by hand.
-- **Items whose name matches `keep`** in the file of the environment.
+- **Items whose name matches `keep`** of the environment.
+- **The items of the Fabric Apps** of the environment: the app, its SQL
+  database and its functions.
 - **Items of a type the run does not manage**, such as a dashboard, or
   without dev connected to Git, any item but a variable library, a semantic
   model or a report.
@@ -350,14 +477,19 @@ workspace should have.
 
 ## Before you start
 
-- **pyfabricops 0.12.0 or later, and PyYAML 6.** The pipeline installs
-  `pyfabricops>=0.12.0,<0.13.0`: before 1.0, a new minor version may change
-  behavior, so move to one on purpose.
-- **A service principal**, allowed to call the Fabric and Power BI APIs by
+- **uv**, which installs the Python dependencies of `pyproject.toml`, at
+  the versions of `uv.lock`, and Python 3.13 (`.python-version`). The
+  scripts use `pyfabricops>=0.12.0,<0.13.0`: before 1.0, a new minor
+  version may change behavior, so move to one on purpose with `uv lock
+  --upgrade-package pyfabricops`.
+- **Node.js 20, 22 or 24**, only for the apps.
+- **A service principal per environment** (or one for all, without apps
+  and within one tenant), allowed to call the Fabric and Power BI APIs by
   the tenant settings, Contributor of each workspace it deploys to, able to
   read the items of dev when dev is connected to Git, and with Git
   credentials of its own on dev (see
   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
+  Add no API permission to it: Fabric does not use them.
 - **A shareable cloud connection per environment** to each SQL server and
   database an import model reads, with the service principal as a user of
   it. The script finds it by server and database, so no connection name or
@@ -372,58 +504,203 @@ workspace should have.
 - **For each mirrored database**, a source of its own per environment, and
   the access at that source of [Mirrored databases](#mirrored-databases).
 - **A `.env` file**, copied from `.env.example`, with the credentials of the
-  service principal. Keep it out of Git, and never paste its values
-  anywhere else.
+  service principal of the environment you run against. Keep it out of
+  Git, and never paste its values anywhere else.
 
 ## Run it
 
 From the root of the repository:
 
 ```bash
-python scripts/deploy.py --environment prod --plan
+uv sync
+uv run python scripts/deploy.py --environment prod --plan
+uv run python scripts/deploy_app.py --environment dev
 ```
+
+`deploy.py`:
 
 | Option | What it does |
 | :--- | :--- |
 | *(none)* | Deploys, activates the value set, starts mirroring, binds and refreshes. For the environment connected to Git, updates it from Git. |
-| `--branch` | Instead of `--environment`, runs for the environment whose `branch` matches, such as `--branch main`. |
+| `--branch` | Instead of `--environment`, runs for the environment whose `branch` matches, such as `--branch main`, when only one does. |
 | `--plan` | Prints what a run would send, delete or update from Git, and changes nothing. |
 | `--reconcile` | Reports how the workspace stands against the repository, including the active value sets and the mirroring of each mirrored database, or the Git status for the environment connected to Git, and changes nothing. Exits with 1 when anything differs, an orphan included. |
-| `--workspace` | Runs for another workspace than the one of the file. |
+| `--workspace` | Runs for another workspace than the one of `environments.yml`. |
 | `--source` | Reads the items from another folder than `fabric-workspace`. |
 | `--no-refresh` | Binds the models but does not refresh them. |
-| `--allow-deletions` | Deletes the orphans of the workspace, but those that hold data and those of `keep`. Without it, they are only reported. |
+| `--allow-deletions` | Deletes the orphans of the workspace, but those that hold data, those of `keep` and those of the apps. Without it, they are only reported. |
 | `--log-level` | How much pyfabricops logs as the run goes: `INFO` by default, which names each definition it reads; `DEBUG` for each API call, payloads included. |
+
+`deploy_app.py`:
+
+| Option | What it does |
+| :--- | :--- |
+| `--environment` | The environment whose apps to deploy. |
+| `--apps` | Only these apps, by folder, comma-separated. |
+| `--bind-only` | Binds the semantic models and stops. |
+| `--placeholder` | With `--bind-only`: placeholder IDs, no lookup and no secret, for the CI. |
+| `--force` | Allows schema changes that lose data (`rayfin up --force`). |
 
 ## Deploy from CI
 
-The pipeline runs the same script, and names no environment of its own: a
-first job runs `scripts/environments.py --branch <branch>`, which prints
-the environment whose `branch` matches, and the deployment runs in the
-environment of that name. By default, `develop` updates dev from Git, as
-it is connected to Git; `main` deploys to prod; any other branch deploys
-to nothing, and its run succeeds.
+Two pipelines on each platform: `ci` checks every pull request, with no
+secret, and `deploy` deploys. A first job of `deploy`, with no secret, runs
+`scripts/resolve.py`: it lists the environments of the branch and, for
+each, whether its workspace or which of its apps changed since the last
+run of the pipeline that succeeded on that branch. Then one job per
+environment that has something to deploy installs the scripts with uv,
+deploys the workspace, then installs Node.js and deploys the apps. A
+deployment that failed leaves its change to the next run, which compares
+with the last run that succeeded; when that run is unknown, everything is
+deployed, which costs time and never correctness. A manual run deploys
+what it is asked to (`components`: all, workspace or apps), compared with
+nothing.
 
 | | Azure DevOps | GitHub Actions |
 | :--- | :--- | :--- |
-| Definition | `azure-pipelines/deploy.yml` | `.github/workflows/deploy.yml` |
-| Credentials | the variable group `fabric` | the secrets of the environments `dev` and `prod` |
-| Environment of a run | the first stage reads it from `environments/`; one stage per name of the `environments` parameter, and only the one of the branch runs | the first job reads it from `environments/`; the deployment job runs in it |
-| Adding an environment | its file, and its name in the `environments` parameter | its file |
-| Approval | an Approval check on the environment `prod` | required reviewers on the environment `prod` |
+| Definitions | `azure-pipelines/ci.yml`, `azure-pipelines/deploy.yml` | `.github/workflows/ci.yml`, `.github/workflows/deploy.yml` |
+| Credentials | a variable group `fabric-<environment>` per environment | the secrets of the GitHub environment of each environment |
+| Environments of a run | one stage per name of the `environments` parameter; only those `resolve.py` names run | one job per environment `resolve.py` names, from a matrix |
+| Adding an environment | its entry, its name in the `environments` parameter, and its variable group | its entry, and its GitHub environment |
+| Approval | an Approval check on the environment | required reviewers on the environment |
 | One run at a time | an Exclusive Lock check on each environment | `concurrency`, per environment |
-| Repository access | read only | `permissions: contents: read` |
+| The last successful run | the Builds API, with `System.AccessToken` | the Actions API, with `actions: read` |
+| Cache | `Cache@2`: uv, npm | uv, `node_modules` of the apps |
+| Pull request check | a Build Validation policy with `ci.yml` | the required status `check` |
 
-In Azure DevOps, create the pipeline from **Existing Azure Pipelines YAML
-file**, pointing at `azure-pipelines/deploy.yml`. Allow it to use the
-variable group and the environments, or **Permit** them on the first run;
-until then, a run fails with "Variable group was not found or is not
-authorized for use". In GitHub Actions, create the environments, with their
-secrets and reviewers, before the first push: a job creates an environment
-it names that does not exist, with no protection rule.
+In Azure DevOps, create both pipelines from **Existing Azure Pipelines
+YAML file**. Allow `deploy` to use the variable groups and the
+environments, or **Permit** them on the first run; until then, a run fails
+with "Variable group was not found or is not authorized for use". In
+GitHub Actions, create the environments, with their secrets and reviewers,
+before the first push: a job creates an environment it names that does not
+exist, with no protection rule. Protect the branches that deploy with a
+required pull request and the `check` status.
 
 There is no scheduled drift report: every deployment reconciles and sends
 back what differs, and `--reconcile` checks a workspace by hand at any time.
+
+## Tests
+
+`ci` checks `environments.yml` (and, on Azure DevOps, that the
+`environments` parameter of `deploy.yml` lists its environments), runs the
+tests of `tests/` and checks the apps. `deploy` runs the tests of
+`tests/post_deploy/` at the end of the job of each environment, with its
+credentials and `ENVIRONMENT`. Each step is skipped while its folder holds
+no `test_*.py`. See [tests/README.md](tests/README.md) for examples.
+
+The scripts carry their own tests in `scripts/tests/`; the template checks
+them with ruff, mypy and pytest in `template-quality.yml`, which runs only
+in the template repository.
+
+```bash
+uv run pytest                             # tests/ and scripts/tests/
+ENVIRONMENT=dev uv run pytest tests/post_deploy
+```
+
+## Fabric Apps
+
+A Fabric App goes one of two ways.
+
+**From the workspace connected to Git (no Node).** Fabric Git integration
+writes a Fabric App of dev in `fabric-workspace/<name>.AppBackend/`:
+`rayfin.yml`, the schema of its database (`data/dab-config.json`) and its
+built frontend (`frontend/static-app.zip`). `scripts/deploy.py` creates or
+updates the app from that definition, after the other items, and Fabric
+makes the SQL database and the functions of its backend. The IDs of dev
+become those of the target in `rayfin.yml` and in the files of the
+frontend, as the ID of a semantic model the code of the app holds. The
+frontend finds its backend at run time, from the `rayfin.config.json` the
+app is served with, so the build of dev serves prod. Nothing builds the
+app in the pipeline: it is the build of dev, as last committed.
+
+Fabric Git integration does not see an app deployed again to dev with
+`rayfin up`: its definition changes, but Source control shows nothing to
+commit. Write it into the repository instead, with the `.env` of dev:
+
+```bash
+uv run python scripts/export_apps.py            # all the apps of dev
+uv run python scripts/export_apps.py --check    # exit 1 when one differs
+```
+
+Commit `fabric-workspace/` and bring it to `develop` as any change. The
+run of `develop` then updates dev from Git, and Fabric does not let a
+service principal update a Fabric App whose connectors read semantic
+models, even one with Build on them (`Could not verify Build permission`).
+dev has the app already: select **Update all** in Source control of dev,
+as a user with Build on those models, such as the owner of the app, and
+run the pipeline of `develop` again. The other environments are deployed
+as usual.
+
+**From its Rayfin project in `apps/<name>/`.** `scripts/deploy_app.py`
+runs the [Rayfin CLI](https://learn.microsoft.com/fabric/apps/cli-reference)
+(`rayfin up`) for each app of the environment, after the workspace, and
+builds it for each one:
+
+1. looks up the workspace of the app and the semantic models it reads, by
+   name, so the repository holds no ID of the tenant;
+2. binds the app to those models: a `dataapp`-style app reads semantic
+   models through `@microsoft/fabric-app-data`, which writes their IDs into
+   the bundle at build time, so each environment gets its own build;
+3. runs `rayfin up --workspace-id <id> --item-name <item> --yes`, which
+   builds the app, syncs its settings, applies the database schema and
+   uploads the bundle; `--yes` reuses the app of that name;
+4. checks the deployed endpoint (`rayfin up status`, HTTP 200).
+
+The Rayfin CLI gets an access token of the service principal in
+`RAYFIN_TOKEN`, never its secret: no `rayfin login`, no secret on a command
+line, nothing stored on the agent. Neither the CLI nor the build of the
+app sees `FAB_CLIENT_SECRET`.
+
+```yaml
+apps:
+  sales:
+    item: Sales App               # the Fabric App item, in every environment
+
+environments:
+  prod:
+    workspace: Sales-PRD
+    apps:
+      sales:
+        workspace: Apps-PRD       # optional: the app in another workspace
+        item: Sales               # optional: another name in this one
+        semanticModels:           # by the alias the app code uses
+          sales: Sales Model      # a model of the app's workspace, name or ID
+          finance: { workspace: Shared, model: Finance }
+```
+
+Every environment of an app binds the same aliases, as its code reads
+them all. An app is deployed only to the environments that list it, and
+only once its folder holds `package.json` (see `apps/README.md`).
+
+Pick one way for each app: the same app in `fabric-workspace/` and in
+`apps/` would be deployed twice.
+
+**Only the owner of a Fabric App can deploy to it.** Being Admin of the
+workspace is not enough: a deployment by anyone else fails with
+`403 Forbidden: Only AppBackend artifact owner can perform this operation`.
+The identity that first deploys an app becomes its owner, and stays so.
+So each environment that has apps has a service principal of its own,
+whose secret lives only where that environment is deployed from: the
+pipeline for prod, `.env` on the developers' machines for dev. There is no
+transfer of ownership: to give an app another owner, delete it, delete it
+for good from the workspace recycle bin (its name stays taken there), and
+deploy again. Its SQL data is lost.
+
+The items an app makes in its workspace, the app itself, its SQL database
+and its functions, are not the workspace's: `deploy.py --reconcile` does
+not count them as orphans, and `--allow-deletions` never deletes them.
+
+**Schema changes.** The SQL database of an app gets its schema from the
+entities of `apps/<name>/rayfin/data/`, applied by every `rayfin up`. A
+change that loses data, such as dropping a column, fails the deployment;
+to apply it on purpose, run the deploy pipeline by hand with *force*, or
+`deploy_app.py --force` locally for dev.
+
+A tenant admin enables **Fabric Apps (preview)**, **Service principals can
+use Fabric APIs** and, for apps that read semantic models, **Semantic Model
+Execute Queries REST API**. The users of an app need Build and Read on the
+models it reads: it queries them as the signed-in user.
 
 ## Good to know
 
