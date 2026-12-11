@@ -72,8 +72,8 @@ compares no workspace, and a change to the workspace installs no Node.js.
 2. **Fill in `environments.yml`.** Replace `workspace-name-or-id-dev` and
    `workspace-name-or-id-prod` with the name or ID of each workspace, and
    give each environment its `tenant`. Keep `gitConnected: true` on dev.
-   Keep `valueSet` in `defaults` only if the workspace will have a variable
-   library with a value set of that exact name; otherwise remove it (see
+   Uncomment `valueSet` in `defaults` only if the workspace has a variable
+   library with a value set of that exact name (see
    [The environments](#the-environments)).
 3. **Connect dev to Git** (Workspace settings > Git integration) on
    `develop`, with `fabric-workspace` as the Git folder.

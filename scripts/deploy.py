@@ -98,9 +98,10 @@ in the same tenant: across tenants, the repository has no environment
 connected to Git. A repository with no item deploys nothing and calls
 nothing.
 
-The items of the Fabric Apps of the environment (see deploy_app.py) are
-not the script's: --reconcile does not count them as orphans, and
---allow-deletions never deletes them.
+The items of the Fabric Apps (see deploy_app.py) are not the script's,
+whether the environment lists them or Fabric Git integration wrote them in
+the repository: it never deploys them, --reconcile does not count them as
+orphans, and --allow-deletions never deletes them.
 
 A variable library is sent as it is: its value sets hold what differs
 between environments, for the items that read it. The value set of the
@@ -314,7 +315,20 @@ def direct_lake(model: SourceItem) -> bool:
 
 def by_hand(items: Sequence[SourceItem]) -> list[SourceItem]:
     """The items of a type the script does not deploy, made by hand."""
-    return [item for item in items if item.item_type not in ITEM_TYPES]
+    return [
+        item
+        for item in items
+        if item.item_type not in ITEM_TYPES and item.item_type not in APP_TYPES
+    ]
+
+
+def fabric_apps(items: Sequence[SourceItem]) -> list[SourceItem]:
+    """
+    The Fabric Apps among the items, as Fabric Git integration writes them
+    for a workspace connected to Git: deploy_app.py deploys them, from
+    their Rayfin project in apps/, never this script.
+    """
+    return [item for item in items if item.item_type == "AppBackend"]
 
 
 def unsupported(
@@ -632,17 +646,22 @@ def orphans(
     return deleted, kept
 
 
-def app_items(reconciliation: Any, environment: Environment) -> set[ItemKey]:
+def app_items(
+    reconciliation: Any,
+    environment: Environment,
+    items: Sequence[SourceItem],
+) -> set[ItemKey]:
     """
-    The items of the workspace that belong to the Fabric Apps of the
-    environment: the item of each app whose workspace is this one, and,
-    with one, the databases and functions rayfin up makes for them.
+    The items of the workspace that belong to Fabric Apps: the item of each
+    app of the environment whose workspace is this one, and of each app of
+    the repository, and, with one, the databases and functions rayfin up
+    makes for them.
     """
     names = {
         app.item
         for app in environment.apps.values()
         if app.workspace == environment.workspace
-    }
+    } | {item.name for item in fabric_apps(items)}
     if not names:
         return set()
     return {
@@ -1434,6 +1453,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{label(item.key)}: not deployed; the one made by hand in "
                 f"{environment.name} is used."
             )
+        declared = {app.item for app in environment.apps.values()}
+        for item in fabric_apps(items):
+            print(
+                f"{label(item.key)}: a Fabric App, deployed by deploy_app.py"
+                + (
+                    "."
+                    if item.name in declared
+                    else ", once its Rayfin project is in apps/ and listed "
+                    f"under apps of {environment.where}."
+                )
+            )
         given = read_parameters(environment, items)
         value_set = read_value_set(environment, items)
         # Those of the file, and of the repository for the others.
@@ -1464,7 +1494,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # the repository has them: no line, and no difference, for them.
         # Nor for the items of the Fabric Apps of the environment, which
         # deploy_app.py deploys.
-        apps = app_items(reconciliation, environment)
+        apps = app_items(reconciliation, environment, items)
         made = {f"UNMANAGED {i.name}.{i.item_type}:" for i in by_hand(items)}
         made |= {f"UNMANAGED {name}.{item_type}:" for item_type, name in apps}
         keys = {item.key for item in items} | apps
@@ -1496,6 +1526,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok and in_place else 1
 
         for item in items:
+            if item.item_type in APP_TYPES:
+                continue
             found = (
                 ids.references(item.key, item.folder).missing
                 if ids is not None

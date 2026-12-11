@@ -12,11 +12,11 @@
 
 # What every environment deployed through the API has unless it says
 # otherwise: tenant, valueSet, parameters, connections and keep.
-defaults:
-  # The value set made active in every variable library after a
-  # deployment. Every library must have one of this exact name; remove it
-  # to keep the default values, which are those of dev.
-  valueSet: Production
+# defaults:
+#   # The value set made active in every variable library after a
+#   # deployment. Every library must have one of this exact name, and a
+#   # repository with no variable library takes none.
+#   valueSet: Production
 
 environments:
   # The environment Fabric Git integration writes: its workspace is
