@@ -42,6 +42,7 @@ on:
       - apps/**
       - environments.yml
       - scripts/**
+      - "!scripts/tests/**"
       - pyproject.toml
       - uv.lock
       - .python-version
@@ -188,3 +189,14 @@ jobs:
         run: >
           uv run --no-sync python scripts/deploy_app.py
           --environment "$ENVIRONMENT" --apps "$APPS" $FORCE
+
+      # The tests of tests/post_deploy/ against the environment just
+      # deployed, once that folder holds one (see tests/README.md).
+      - name: Tests after the deploy
+        run: |
+          if [ -z "$(find tests/post_deploy -name 'test_*.py' 2>/dev/null)" ]; then
+            echo "No test in tests/post_deploy/."
+            exit 0
+          fi
+          uv sync --locked --no-dev --group test
+          uv run --no-sync pytest -q tests/post_deploy

@@ -39,7 +39,8 @@ deploys to every one of them, each with its own credentials.
 Run as a script, it answers the pipelines::
 
     python environments.py --branch main     # the environments, one a line
-    python environments.py --check           # validates the file
+    python environments.py --check           # validates the file, and the
+                                             # list of azure-pipelines/
     python environments.py --names           # every environment, one a line
 """
 
@@ -533,6 +534,45 @@ def for_branch(branch: str) -> list[Environment]:
     return [e for e in read_all() if e.deploys(branch)]
 
 
+def azure_pipelines_mismatch(
+    environments: Sequence[Environment],
+    pipeline: Path = ROOT / "azure-pipelines" / "deploy.yml",
+) -> str | None:
+    """
+    What the deploy pipeline of Azure DevOps lacks or has too many, if any.
+
+    Azure DevOps needs the environments when it compiles the pipeline, so
+    the pipeline lists them in its environments parameter: an environment
+    with a branch that the list lacks would never be deployed. A repository
+    without that pipeline (on GitHub) has nothing to match.
+    """
+    if not pipeline.is_file():
+        return None
+    parameters = yaml.safe_load(pipeline.read_text(encoding="utf-8-sig"))
+    listed = next(
+        (
+            p.get("default") or []
+            for p in (parameters or {}).get("parameters") or []
+            if p.get("name") == "environments"
+        ),
+        [],
+    )
+    deployed = sorted(e.name for e in environments if e.branches)
+    if sorted(listed) == deployed:
+        return None
+    where = (
+        pipeline.relative_to(ROOT).as_posix()
+        if pipeline.is_relative_to(ROOT)
+        else pipeline
+    )
+    return (
+        f"The environments parameter of {where} lists "
+        f"{', '.join(sorted(listed)) or 'nothing'}; it must list the "
+        f"environments of {CONFIG.name} that have a branch: "
+        f"{', '.join(deployed) or 'none'}."
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Answer the pipelines: the environments of a branch, or a check."""
     parser = argparse.ArgumentParser(
@@ -553,10 +593,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.check:
-        for environment in read_all():
+        environments = read_all()
+        for environment in environments:
             targets = ", ".join(environment.branches) or "no pipeline"
             apps = ", ".join(environment.apps) or "no app"
             print(f"{environment.name}: {targets}; {apps}")
+        mismatch = azure_pipelines_mismatch(environments)
+        if mismatch:
+            raise SystemExit(mismatch)
         return 0
     if args.names:
         print("\n".join(names()))

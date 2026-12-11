@@ -3,9 +3,10 @@
 # `fabric-app-data generate` only writes IDs into the bundle and calls
 # nothing; deploy.yml binds the real ones.
 #
-# environments.yml, the scripts and the pipelines are always checked. The
-# steps of the apps run only once apps/ holds one (apps/<name>/package.json),
-# for each app.
+# environments.yml is always checked; the tests of tests/ once it holds one
+# (tests/test_*.py); the steps of the apps once apps/ holds one
+# (apps/<name>/package.json), for each app. The scripts themselves are
+# checked by the template they come from (template-quality.yml).
 #
 # No paths filter: "check" is a required status of the branches that
 # deploy, and a workflow skipped by a filter never reports it, which would
@@ -36,17 +37,14 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Install the scripts
-        run: uv sync --locked
+        run: uv sync --locked --no-dev --group test
 
       - name: environments.yml
         run: uv run --no-sync python scripts/environments.py --check
 
-      - name: Scripts (ruff, mypy, pytest)
-        run: |
-          uv run --no-sync ruff check scripts tests
-          uv run --no-sync ruff format --check scripts tests
-          uv run --no-sync mypy scripts tests
-          uv run --no-sync pytest -q
+      # Exit code 5: pytest found no test, as when tests/ holds none.
+      - name: Tests of tests/
+        run: uv run --no-sync pytest -q tests || [ $? -eq 5 ]
 
       - name: Apps in apps/
         id: apps

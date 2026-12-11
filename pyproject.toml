@@ -15,9 +15,13 @@ dependencies = [
 [dependency-groups]
 # What the first job of a pipeline needs to read environments.yml.
 config = ["pyyaml>=6,<7"]
+# The tests of tests/: the CI runs them, and a deploy those of
+# tests/post_deploy/.
+test = ["pytest>=8"]
+# The checks of the scripts themselves (see scripts/tests/).
 dev = [
+    { include-group = "test" },
     "mypy>=1.15",
-    "pytest>=8",
     "ruff>=0.11",
     "types-pyyaml",
     "types-requests",
@@ -46,4 +50,8 @@ explicit_package_bases = true
 
 [tool.pytest.ini_options]
 pythonpath = ["scripts"]
-testpaths = ["tests"]
+# tests/ holds the tests of the repository, scripts/tests/ those of the
+# scripts. tests/post_deploy/ runs only after a deploy, against the
+# workspace, so a bare pytest leaves it out.
+testpaths = ["tests", "scripts/tests"]
+norecursedirs = [".*", "__pycache__", "node_modules", "post_deploy"]

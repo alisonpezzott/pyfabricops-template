@@ -1,0 +1,46 @@
+# The checks of the scripts themselves (ruff, mypy, pytest of
+# scripts/tests/), for the template they come from. In a repository made
+# from the template its job is skipped, as the condition below names the
+# template: delete this file there, or drop the condition to keep checking
+# scripts you change.
+
+name: Template quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    if: github.repository == 'alisonpezzott/pyfabricops-template'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.8"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the scripts
+        run: uv sync --locked
+
+      - name: Ruff
+        run: |
+          uv run --no-sync ruff check scripts tests
+          uv run --no-sync ruff format --check scripts tests
+
+      - name: Mypy
+        run: uv run --no-sync mypy scripts
+
+      - name: Pytest
+        run: uv run --no-sync pytest -q scripts/tests

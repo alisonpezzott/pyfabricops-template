@@ -51,9 +51,12 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
+├── scripts/tests/                    the tests of the scripts, for the template
+├── tests/                            your tests: of the files, and of the workspace after a deploy
 ├── pyproject.toml, uv.lock           the Python dependencies, installed by uv
 ├── azure-pipelines/{ci,deploy}.yml   Azure DevOps: pull request checks, deployment
 ├── .github/workflows/{ci,deploy}.yml GitHub Actions: pull request checks, deployment
+├── .github/workflows/template-quality.yml  checks the scripts, in the template only
 └── .env.example                      the credentials, for local runs
 ```
 
@@ -92,6 +95,25 @@ compares no workspace, and a change to the workspace installs no Node.js.
 8. **Create the pipelines** of [Deploy from CI](#deploy-from-ci).
 9. **Check the first deployment** before running it:
    `uv run python scripts/deploy.py --environment prod --plan`.
+
+### What to keep
+
+A new repository needs only what it uses. Always keep `environments.yml`,
+`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`,
+`fabric-workspace/`, `scripts/environments.py`, `common.py`, `resolve.py`
+and `deploy.py`, and the pipelines of one platform. The rest can go:
+
+| Delete | When |
+| :--- | :--- |
+| `azure-pipelines/` or `.github/` | the platform you do not use |
+| `.github/workflows/template-quality.yml`, `scripts/tests/` | always: they check the scripts in the template, and do nothing elsewhere |
+| `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
+| `scripts/export_apps.py` | no app from the workspace connected to Git |
+| `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
+| `tests/` | you write no test; the CI and the deploy skip it while it holds none |
+
+Keep `scripts/tests/` and `template-quality.yml`, without its condition on
+the repository, if you change the scripts and want them checked.
 
 `fabric-workspace/README.md` only keeps the folder in Git while it has no
 items. Fabric Git integration ignores it, and so does the script. A
@@ -269,10 +291,11 @@ Workspace names, tenant IDs and connection names in `environments.yml` are
 the data of a client: keep the repository of a client private, and never
 paste them in an issue, a chat or a public log. The scripts print no ID.
 
-## Migrating from `environments/`
+## Migrating from an earlier setup
 
-Before `environments.yml`, each environment was a file of `environments/`.
-The scripts stop while that folder holds a `.yml` file. To move:
+From an earlier copy of this template or from `fabric-apps-cicd`. Before
+`environments.yml`, each environment was a file of `environments/`. The
+scripts stop while that folder holds a `.yml` file. To move:
 
 1. Put the content of each `environments/<name>.yml` under
    `environments: <name>:` in `environments.yml`, indented once.
@@ -283,7 +306,13 @@ The scripts stop while that folder holds a `.yml` file. To move:
    one per environment (or make one per environment with the same values).
 5. From `fabric-apps-cicd`: move `app/` to `apps/<name>/`, and `item` and
    `semanticModels` of each environment file under `apps: <name>:` of its
-   environment, with `apps: { <name>: { item: ... } }` at the top.
+   environment, with `apps: { <name>: { item: ... } }` at the top. Its
+   pipelines and `scripts/` give way to those of this template, and
+   `scripts/requirements.txt` to `pyproject.toml` and `uv.lock`; on GitHub,
+   the secrets move to the GitHub environment of each environment.
+6. From an earlier copy of this template: the tests of the scripts moved
+   from `tests/` to `scripts/tests/`, and `ci` no longer runs ruff and
+   mypy on them; `tests/` is yours (see [Tests](#tests)).
 
 ## The environment connected to Git
 
@@ -550,6 +579,24 @@ required pull request and the `check` status.
 
 There is no scheduled drift report: every deployment reconciles and sends
 back what differs, and `--reconcile` checks a workspace by hand at any time.
+
+## Tests
+
+`ci` checks `environments.yml` (and, on Azure DevOps, that the
+`environments` parameter of `deploy.yml` lists its environments), runs the
+tests of `tests/` and checks the apps. `deploy` runs the tests of
+`tests/post_deploy/` at the end of the job of each environment, with its
+credentials and `ENVIRONMENT`. Each step is skipped while its folder holds
+no `test_*.py`. See [tests/README.md](tests/README.md) for examples.
+
+The scripts carry their own tests in `scripts/tests/`; the template checks
+them with ruff, mypy and pytest in `template-quality.yml`, which runs only
+in the template repository.
+
+```bash
+uv run pytest                             # tests/ and scripts/tests/
+ENVIRONMENT=dev uv run pytest tests/post_deploy
+```
 
 ## Fabric Apps
 

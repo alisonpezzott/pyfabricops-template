@@ -2,9 +2,10 @@
 # the semantic models of the apps are bound to placeholder IDs (see
 # scripts/deploy_app.py).
 #
-# environments.yml, the scripts and the pipelines are always checked. The
-# steps of the apps run only once apps/ holds one (apps/<name>/package.json),
-# for each app.
+# environments.yml is always checked; the tests of tests/ once it holds one
+# (tests/test_*.py); the steps of the apps once apps/ holds one
+# (apps/<name>/package.json), for each app. The scripts themselves are
+# checked by the template they come from.
 #
 # Azure Repos ignores the pr trigger below: there, add this pipeline as a
 # Build Validation policy of each branch that deploys (Project settings >
@@ -45,18 +46,15 @@ steps:
       key: 'uv | "$(Agent.OS)" | uv.lock'
       path: $(UV_CACHE_DIR)
 
-  - script: uv sync --locked
+  - script: uv sync --locked --no-dev --group test
     displayName: Install the scripts
 
   - script: uv run --no-sync python scripts/environments.py --check
     displayName: environments.yml
 
-  - script: |
-      uv run --no-sync ruff check scripts tests
-      uv run --no-sync ruff format --check scripts tests
-      uv run --no-sync mypy scripts tests
-      uv run --no-sync pytest -q
-    displayName: Scripts (ruff, mypy, pytest)
+  # Exit code 5: pytest found no test, as when tests/ holds none.
+  - script: uv run --no-sync pytest -q tests || [ $? -eq 5 ]
+    displayName: Tests of tests/
 
   - script: |
       apps=""

@@ -77,6 +77,8 @@ trigger:
       - uv.lock
       - .python-version
       - azure-pipelines/deploy.yml
+    exclude:
+      - scripts/tests
 
 pr: none
 
@@ -205,6 +207,23 @@ stages:
                         # none; this only keeps it from failing on an agent
                         # with no OS keychain.
                         RAYFIN_ENCRYPTION_FALLBACK_ENABLED: "true"
+                        FAB_TENANT_ID: $(FAB-TENANT-ID)
+                        FAB_CLIENT_ID: $(FAB-CLIENT-ID)
+                        FAB_CLIENT_SECRET: $(FAB-CLIENT-SECRET)
+
+                    # The tests of tests/post_deploy/ against the
+                    # environment just deployed, once that folder holds one
+                    # (see tests/README.md).
+                    - script: |
+                        if [ -z "$(find tests/post_deploy -name 'test_*.py' 2>/dev/null)" ]; then
+                          echo "No test in tests/post_deploy/."
+                          exit 0
+                        fi
+                        uv sync --locked --no-dev --group test
+                        uv run --no-sync pytest -q tests/post_deploy
+                      displayName: Tests after the deploy
+                      env:
+                        ENVIRONMENT: ${{ environment }}
                         FAB_TENANT_ID: $(FAB-TENANT-ID)
                         FAB_CLIENT_ID: $(FAB-CLIENT-ID)
                         FAB_CLIENT_SECRET: $(FAB-CLIENT-SECRET)
