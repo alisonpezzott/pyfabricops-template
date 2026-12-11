@@ -36,7 +36,7 @@ extend-exclude = ["fabric-workspace", "apps"]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["common", "deploy", "deploy_app", "environments", "resolve", "setup_git_credentials"]
+known-first-party = ["common", "deploy", "deploy_app", "environments", "export_apps", "resolve", "setup_git_credentials"]
 
 [tool.mypy]
 strict = true

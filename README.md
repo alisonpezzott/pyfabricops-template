@@ -50,6 +50,7 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
+├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
 ├── pyproject.toml, uv.lock           the Python dependencies, installed by uv
 ├── azure-pipelines/{ci,deploy}.yml   Azure DevOps: pull request checks, deployment
 ├── .github/workflows/{ci,deploy}.yml GitHub Actions: pull request checks, deployment
@@ -565,6 +566,24 @@ frontend, as the ID of a semantic model the code of the app holds. The
 frontend finds its backend at run time, from the `rayfin.config.json` the
 app is served with, so the build of dev serves prod. Nothing builds the
 app in the pipeline: it is the build of dev, as last committed.
+
+Fabric Git integration does not see an app deployed again to dev with
+`rayfin up`: its definition changes, but Source control shows nothing to
+commit. Write it into the repository instead, with the `.env` of dev:
+
+```bash
+uv run python scripts/export_apps.py            # all the apps of dev
+uv run python scripts/export_apps.py --check    # exit 1 when one differs
+```
+
+Commit `fabric-workspace/` and bring it to `develop` as any change. The
+run of `develop` then updates dev from Git, and Fabric does not let a
+service principal update a Fabric App whose connectors read semantic
+models, even one with Build on them (`Could not verify Build permission`).
+dev has the app already: select **Update all** in Source control of dev,
+as a user with Build on those models, such as the owner of the app, and
+run the pipeline of `develop` again. The other environments are deployed
+as usual.
 
 **From its Rayfin project in `apps/<name>/`.** `scripts/deploy_app.py`
 runs the [Rayfin CLI](https://learn.microsoft.com/fabric/apps/cli-reference)

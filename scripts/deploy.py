@@ -250,6 +250,8 @@ TEXT_VALUE = re.compile(
     r'"((?:[^"]|"")*)"(?=\s*meta\s*\[\s*IsParameterQuery\s*=\s*true)',
     re.IGNORECASE,
 )
+# The count of unmanaged items in the summary of a reconciliation.
+UNMANAGED = re.compile(r"\b\d+ unmanaged\b")
 # A partition in Direct Lake, in the file of its table.
 DIRECT_LAKE = re.compile(
     r"^\s*mode:\s*directLake\b", re.MULTILINE | re.IGNORECASE
@@ -1217,6 +1219,16 @@ def update_from_git(
     )
     if not updated.success:
         print(f"{environment}: the update from Git failed: {updated.error}")
+        if "Build permission" in str(updated.error):
+            print(
+                "Fabric does not update a Fabric App whose connectors read "
+                "semantic models from Git as a service principal, even one "
+                "with Build on them. When the app came from "
+                "scripts/export_apps.py, the workspace has it already: "
+                f"select Update all in Source control of {environment}, "
+                "as a user with Build on those models, such as the owner "
+                "of the app, and run this again."
+            )
         return 1
     print(f"{environment} is updated to commit {str(remote)[:12]}.")
     return 0
@@ -1591,11 +1603,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (u.item_type, u.display_name) not in keys
         ]
         print("== Reconciliation")
+        # The count of pyfabricops has the items it reads as unmanaged.
         print(
-            "\n".join(
-                line
-                for line in reconciliation.describe().splitlines()
-                if not line.startswith(tuple(made))
+            UNMANAGED.sub(
+                f"{len(unmanaged)} unmanaged",
+                "\n".join(
+                    line
+                    for line in reconciliation.describe().splitlines()
+                    if not line.startswith(tuple(made))
+                ),
             )
         )
         deleted, kept = orphans(reconciliation, managed, environment)
