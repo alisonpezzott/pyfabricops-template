@@ -7,10 +7,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import deploy_app
 import pytest
 
 import common
+import deploy_app
 import environments
 from environments import App
 

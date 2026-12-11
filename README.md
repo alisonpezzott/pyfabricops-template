@@ -49,6 +49,7 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
+├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── pyproject.toml, uv.lock           the Python dependencies, installed by uv
 ├── azure-pipelines/{ci,deploy}.yml   Azure DevOps: pull request checks, deployment
 ├── .github/workflows/{ci,deploy}.yml GitHub Actions: pull request checks, deployment
@@ -80,8 +81,9 @@ compares no workspace, and a change to the workspace installs no Node.js.
 4. **Commit the items of dev** from **Source control** in the workspace.
    Fabric writes one folder per item into `fabric-workspace/`.
 5. **Give the service principal Git credentials on dev**, so that a run
-   of `develop` can update it from Git (see
-   [The environment connected to Git](#the-environment-connected-to-git)).
+   of `develop` can update it from Git:
+   `uv run python scripts/setup_git_credentials.py` (see
+   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
 6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
    [Fabric Apps](#fabric-apps)).
 7. **Prepare the credentials and connections** listed in
@@ -305,34 +307,42 @@ workspace is not on the commit of its branch, or has changes not committed.
 ### Git credentials of the service principal
 
 The service principal calls the Git API as itself, so it needs Git
-credentials of its own on the dev workspace. Being a user of a source
-control connection is not enough: its credentials must point at it. Set it
-up once:
+credentials of its own on the dev workspace: Fabric keeps them per identity
+and per workspace, and the connection of the workspace to Git, made by
+whoever connected it, is not the service principal's. Set them up once:
 
-1. Create a source control connection to the repository in **Manage
-   connections and gateways**: for GitHub, of type GitHub with a
-   fine-grained token that can read and write the contents of the
-   repository; for Azure DevOps, of type Azure DevOps source control.
-   Make the service principal a user of it.
-2. As the service principal, with the `.env` of [Run it](#run-it), point
-   its Git credentials on the dev workspace at that connection:
+1. Have a source control connection to the repository in **Manage
+   connections and gateways**: for Azure DevOps, of type Azure DevOps
+   source control; for GitHub, of type GitHub with a fine-grained token
+   that can read and write the contents of the repository. Make the
+   service principal a user of it. When the connection takes its
+   credentials from Azure Key Vault, give the service principal access to
+   that Azure Key Vault reference and to the secrets of the key vault
+   (such as Key Vault Secrets User) too.
+2. With the `.env` of the service principal of the pipeline of dev (the
+   secrets of the `dev` environment, or the `fabric-dev` variable group):
 
-   ```python
-   import pyfabricops as pf
-   from dotenv import load_dotenv
-
-   load_dotenv()
-   pf.set_auth_provider("env")
-   pf.update_my_git_connection(
-       "<dev workspace>",
-       request_body_type="UpdateGitCredentialsToConfiguredConnectionRequest",
-       connection_id="<connection id>",
-   )
+   ```bash
+   uv run python scripts/setup_git_credentials.py
    ```
 
+   It finds the connection that points at the repository of the workspace
+   (or takes `--connection <name or ID>`), points the credentials of the
+   service principal at it, and reads the Git status back with them.
+   `--check` only tells whether they work.
+
 Until then, a run of `develop` fails with `GitCredentialsNotConfigured` and
-a pointer here. The setting belongs to one service principal on one
-workspace, and Fabric keeps it. Set it up again when:
+a pointer here. The script names the errors it knows and what to do:
+
+| Error | Cause |
+| :--- | :--- |
+| `GitCredentialsNotConfigured` | The service principal has no Git credentials on the workspace yet. |
+| `DMTS_UserIsNotAllowedToAccessAzureKeyVaultConnectionErrorCode` | The connection takes its credentials from Azure Key Vault, which the service principal may not read. |
+| `ConnectionNotFound` | The service principal is not a user of the connection. |
+| `InsufficientPrivileges` | The service principal may not change the Git settings of the workspace. |
+
+The setting belongs to one service principal on one workspace, and Fabric
+keeps it. Run the script again when:
 
 - a repository made from this template has a dev workspace of its own;
 - the pipeline uses another service principal;

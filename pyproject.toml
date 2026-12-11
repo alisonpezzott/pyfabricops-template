@@ -29,12 +29,14 @@ package = false
 [tool.ruff]
 line-length = 79
 target-version = "py313"
+# Fabric items and Fabric Apps follow their own conventions.
+extend-exclude = ["fabric-workspace", "apps"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["common", "environments", "resolve"]
+known-first-party = ["common", "deploy", "deploy_app", "environments", "resolve", "setup_git_credentials"]
 
 [tool.mypy]
 strict = true

@@ -83,7 +83,8 @@ there. A workspace on the commit of the branch is left alone, and one with
 changes not committed yet is not updated, as that would discard them: the
 run fails and names them. --plan tells what an update would do, and
 --reconcile fails when the workspace is not on the commit of the branch.
-The service principal needs Git credentials of its own on the workspace.
+The service principal needs Git credentials of its own on the workspace:
+scripts/setup_git_credentials.py gives it them, once.
 
 So what
 tells the environments apart is in Git, reviewed like the items, and the
@@ -1075,7 +1076,8 @@ def update_from_git(
         print(
             f"{environment}: could not read its Git status: {result.error}. "
             "The service principal needs Git credentials of its own on the "
-            "workspace (see the README)."
+            "workspace: run scripts/setup_git_credentials.py once, with its "
+            "credentials (see the README)."
         )
         return 1
     status = result.data or {}
