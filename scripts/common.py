@@ -118,6 +118,12 @@ def fabric_token() -> Token:
     return token
 
 
+def keep_secret(secret: str) -> None:
+    """Have hide() replace a secret, such as one read from .env.<env>."""
+    if secret:
+        _SECRETS.add(secret)
+
+
 def mask(secret: str) -> None:
     """Ask the pipeline to hide a value in every line of its log."""
     if os.environ.get("GITHUB_ACTIONS") == "true":

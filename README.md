@@ -49,6 +49,10 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
+├── scripts/init.py                   sets up a new repository (repo, identity, fabric, platform), checks it (doctor), rotates secrets
+├── scripts/init_identity.py          the identity and rotate steps: service principals and their secrets
+├── scripts/init_fabric.py            the fabric step: workspaces, roles, Git connection, connections
+├── scripts/init_platform.py          the platform step: branches, environments, secrets, pipelines
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
 ├── scripts/tests/                    the tests of the scripts, for the template
@@ -74,31 +78,95 @@ compares no workspace, and a change to the workspace installs no Node.js.
      of this repository, then create `develop` from `main`. Importing a
      private repository asks for a personal access token with read access
      to it.
-2. **Fill in `environments.yml`.** Replace `workspace-name-or-id-dev` and
-   `workspace-name-or-id-prod` with the name or ID of each workspace, and
-   give each environment its `tenant`. Keep `gitConnected: true` on dev.
-   Uncomment `valueSet` in `defaults` only if the workspace has a variable
-   library with a value set of that exact name (see
-   [The environments](#the-environments)).
-3. **Connect dev to Git** (Workspace settings > Git integration) on
-   `develop`, with `fabric-workspace` as the Git folder.
-4. **Commit the items of dev** from **Source control** in the workspace.
-   Fabric writes one folder per item into `fabric-workspace/`.
-5. **Give the service principal Git credentials on dev**, so that a run
-   of `develop` can update it from Git:
-   `uv run python scripts/setup_git_credentials.py` (see
-   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
+2. **Answer `init.py repo`:** `uv run python scripts/init.py repo`. It
+   asks for the platform, the environments (workspace, branch and tenant of
+   each; one more per client on the same branch), the value set and the
+   apps, then writes `environments.yml`, lists the environments in the
+   Azure DevOps pipeline, and deletes what the answers leave unused (see
+   [What to keep](#what-to-keep)) once you confirm. It calls nothing
+   outside the repository; `--dry-run` only shows what it would do, and
+   running it again starts from `environments.yml`. To fill in
+   `environments.yml` by hand instead, see
+   [The environments](#the-environments). Give `valueSet` only if the
+   workspace has a variable library with a value set of that exact name.
+3. **Push the repository, and make the service principals:**
+   `uv run python scripts/init.py identity`, signed in with `az login`
+   (`az login --tenant <tenant>` for each other tenant). For each tenant
+   of `environments.yml` it shows what is in place and what it would do,
+   and does it once you confirm:
+   - registers one application, `fabric-deploy-<repository>`, with no API
+     permission, and its service principal, with you as its owner;
+   - makes one client secret per environment, valid for 12 months
+     (`--months`), and writes it straight to `.env.<environment>`, which
+     Git ignores: no secret is shown;
+   - adds the service principal to the security group you name, the one
+     the Fabric administrator allows to call the Fabric APIs (kept in
+     `init.local.yml`, with the ID of the application).
+
+   An environment whose `.env.<environment>` already holds credentials
+   keeps them. For a tenant where you may not register applications, or
+   cannot sign in, it writes `handoff/identity-<environments>.md` instead
+   (Git ignores it), with the `az` commands for the IT of that tenant;
+   `--handoff` writes it for every tenant. The secrets come back through
+   a one-time link, never by e-mail, chat or a ticket, and go in
+   `.env.<environment>` as `.env.example` shows. Paste only the values of
+   that environment, and take care with the data of clients. Prepare the
+   connections listed in [Before you start](#before-you-start).
+4. **Make the workspaces ready:** `uv run python scripts/init.py fabric`,
+   signed in with `az login` (`az login --tenant <tenant>` for each other
+   tenant) as someone who may create workspaces and manage their access.
+   For each environment it shows what is in place and what it would do,
+   and does it once you confirm:
+   - makes the workspace when missing, on the capacity you choose by
+     number (blank for Pro; the answer is kept in `init.local.yml`, which
+     Git ignores); a workspace that exists stays where it is;
+   - makes the service principal of `.env.<environment>` a Contributor of
+     it, unless it has a higher role;
+   - connects the workspace of the environment connected to Git to the
+     repository, on its branch and `fabric-workspace`, with your account:
+     a new workspace takes the items of the branch, and one that holds
+     items keeps them; on GitHub it needs a GitHub source control
+     connection of yours to the repository. Then it gives the service
+     principal its own Git credentials, as
+     [Git credentials of the service principal](#git-credentials-of-the-service-principal)
+     tells;
+   - makes the service principal a user of each connection of
+     `connections`;
+   - reads the tenant settings the pipelines depend on, when you are a
+     Fabric administrator.
+
+   What it cannot do it lists under **Left to you**: a connection to
+   create, a setting of the tenant to enable, a workspace whose roles you
+   may not change. It can run again, and `--dry-run` only shows. By hand
+   instead: connect dev to Git (Workspace settings > Git integration) on
+   `develop` with `fabric-workspace` as the Git folder, and run
+   `uv run python scripts/setup_git_credentials.py`.
+5. **Commit the items of dev** from **Source control** in the workspace,
+   when it held items before: Fabric writes one folder per item into
+   `fabric-workspace/`.
 6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
    [Fabric Apps](#fabric-apps)).
-7. **Prepare the credentials and connections** listed in
-   [Before you start](#before-you-start).
-8. **Create the pipelines** of [Deploy from CI](#deploy-from-ci).
-9. **Check the first deployment** before running it:
-   `uv run python scripts/deploy.py --environment prod --plan`.
+7. **Make the pipelines and their settings:**
+   `uv run python scripts/init.py platform`, signed in with `gh auth login`
+   (GitHub) or `az login` (Azure DevOps). It
+   shows what is in place and what it would make, and makes it once you
+   confirm (see [Deploy from CI](#deploy-from-ci)); `--dry-run` only shows.
+   It can run again: it leaves what exists as it is, and sets the secrets
+   again from `.env.<environment>`. An environment without that file gets
+   everything but its secrets, and a variable group linked to a Key Vault
+   is left as it is.
+8. **Check everything** before the first run:
+   `uv run python scripts/init.py doctor --plan`.
+   For each environment deployed by a branch it checks that the service
+   principal signs in, in the tenant `environments.yml` gives, when its
+   secret expires (a warning 30 days before), that it finds the workspace, that the environment connected to Git is on its
+   branch and folder with Git credentials, and what `deploy.py --plan`
+   would send to the others. It changes nothing and prints no secret.
 
 ### What to keep
 
-A new repository needs only what it uses. Always keep `environments.yml`,
+A new repository needs only what it uses; `init.py repo` deletes the
+rest for you, from your answers. Always keep `environments.yml`,
 `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`,
 `fabric-workspace/`, `scripts/environments.py`, `common.py`, `resolve.py`
 and `deploy.py`, and the pipelines of one platform. The rest can go:
@@ -110,6 +178,7 @@ and `deploy.py`, and the pipelines of one platform. The rest can go:
 | `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
 | `scripts/export_apps.py` | no app from the workspace connected to Git |
 | `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
+| `scripts/init.py`, `init_identity.py`, `init_fabric.py`, `init_platform.py` | once set up, if you will not run `doctor`, rotate a secret or add an environment again |
 | `tests/` | you write no test; the CI and the deploy skip it while it holds none |
 
 Keep `scripts/tests/` and `template-quality.yml`, without its condition on
@@ -119,6 +188,26 @@ the repository, if you change the scripts and want them checked.
 items. Fabric Git integration ignores it, and so does the script. A
 repository with no item in `fabric-workspace/` deploys no workspace, and
 one with no `apps/<name>/package.json` deploys no app.
+
+### Rotate a secret
+
+A secret expires, and the pipelines of its environment stop on that day.
+`uv run python scripts/init.py doctor` tells when each one does. Before
+then, signed in with `az login` as an owner of the application (or an
+Application Administrator):
+
+```bash
+uv run python scripts/init.py rotate --environment prod
+```
+
+It makes a new secret, waits until Entra accepts it, writes it to
+`.env.prod`, sets it in the platform (the GitHub environment, or the
+`fabric-prod` variable group), and checks that it signs in and reaches
+the workspace. Only then does it remove the old secret. When a step
+fails, the old secret still works: fix what failed (a variable group
+linked to a Key Vault takes the new secret by hand), then run it again
+with `--remove-old`, which only removes the old one. `--dry-run` only
+shows.
 
 ## What can go in `fabric-workspace/`
 
@@ -277,6 +366,11 @@ tenant:
       branch: main
       tenant: <tenant-of-client-b>
   ```
+
+  `init.py identity` makes one application in each tenant, signed in to
+  it, or writes a handoff for the IT of a client whose tenant you cannot
+  sign in to; each secret then has its own date, and `rotate` replaces
+  one at a time.
 
 - **dev in one tenant, prod in another.** The items must then hold no ID
   of dev: the repository has no environment connected to Git, and Power BI
@@ -483,9 +577,9 @@ workspace should have.
   version may change behavior, so move to one on purpose with `uv lock
   --upgrade-package pyfabricops`.
 - **Node.js 20, 22 or 24**, only for the apps.
-- **A service principal per environment** (or one for all, without apps
-  and within one tenant), allowed to call the Fabric and Power BI APIs by
-  the tenant settings, Contributor of each workspace it deploys to, able to
+- **A service principal per tenant, with a secret per environment**
+  (`init.py identity` makes them), allowed to call the Fabric and Power BI
+  APIs by the tenant settings, Contributor of each workspace it deploys to, able to
   read the items of dev when dev is connected to Git, and with Git
   credentials of its own on dev (see
   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
@@ -568,7 +662,18 @@ nothing.
 | Cache | `Cache@2`: uv, npm | uv, `node_modules` of the apps |
 | Pull request check | a Build Validation policy with `ci.yml` | the required status `check` |
 
-In Azure DevOps, create both pipelines from **Existing Azure Pipelines
+`init.py platform` makes all of this but the checks of Azure DevOps:
+
+| | Azure DevOps | GitHub Actions |
+| :--- | :--- | :--- |
+| Branches that deploy | made from the default branch when missing | the same |
+| Credentials | the variable group `fabric-<environment>`, `FAB-CLIENT-SECRET` as a secret | the three secrets of the environment |
+| Environments | made, without checks: add Exclusive Lock and Approval by hand | made, with you as required reviewer when you answer yes (the default for a name with `prod`) |
+| Pipelines | `continuous-integration` and `continuous-deployment`, allowed to use the groups and environments | (the workflows) |
+| Pull request check | Build Validation with `ci.yml` on each branch that deploys | protection with a pull request and the `check` status (a private repository needs GitHub Pro, Team or Enterprise) |
+
+It never sends a secret as an argument or prints one. By hand: in Azure
+DevOps, create both pipelines from **Existing Azure Pipelines
 YAML file**. Allow `deploy` to use the variable groups and the
 environments, or **Permit** them on the first run; until then, a run fails
 with "Variable group was not found or is not authorized for use". In

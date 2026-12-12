@@ -2,8 +2,18 @@
 # cache of a project, which deploy.py never sends.
 **/.pbi/localSettings.json
 **/.pbi/cache.abf
-# Credentials of the service principal, for local runs.
+# Credentials of the service principals, for local runs: .env, or one
+# .env.<environment> per environment (scripts/init.py doctor).
 .env
+.env.*
+!.env.example
+# The former environments.yml scripts/init.py keeps when it rewrites it,
+# and its answers that stay out of Git, such as the capacity of a workspace.
+environments.yml.bak
+init.local.yml
+# What init.py identity writes for the IT of a tenant: no secret, but the
+# IDs of the tenant.
+handoff/
 # What the scripts and their checks make locally.
 .venv/
 __pycache__/
