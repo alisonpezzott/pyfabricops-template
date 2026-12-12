@@ -49,7 +49,8 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
-├── scripts/init.py                   sets up a new repository (repo), and checks it (doctor)
+├── scripts/init.py                   sets up a new repository (repo, platform), and checks it (doctor)
+├── scripts/init_platform.py          the platform step: branches, environments, secrets, pipelines
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
 ├── scripts/tests/                    the tests of the scripts, for the template
@@ -97,11 +98,21 @@ compares no workspace, and a change to the workspace installs no Node.js.
 6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
    [Fabric Apps](#fabric-apps)).
 7. **Prepare the credentials and connections** listed in
-   [Before you start](#before-you-start).
-8. **Create the pipelines** of [Deploy from CI](#deploy-from-ci).
-9. **Check everything** before the first run: put the credentials of
-   each environment in `.env.<environment>` (as `.env.example`; Git
-   ignores them) and run `uv run python scripts/init.py doctor --plan`.
+   [Before you start](#before-you-start), and put the credentials of each
+   environment in `.env.<environment>`, as `.env.example` (Git ignores
+   them). Paste only the values of the service principal of that
+   environment, and take care with the data of clients.
+8. **Make the pipelines and their settings:**
+   `uv run python scripts/init.py platform`, signed in with `gh auth login`
+   (GitHub) or `az login` (Azure DevOps), after pushing the repository. It
+   shows what is in place and what it would make, and makes it once you
+   confirm (see [Deploy from CI](#deploy-from-ci)); `--dry-run` only shows.
+   It can run again: it leaves what exists as it is, and sets the secrets
+   again from `.env.<environment>`. An environment without that file gets
+   everything but its secrets, and a variable group linked to a Key Vault
+   is left as it is.
+9. **Check everything** before the first run:
+   `uv run python scripts/init.py doctor --plan`.
    For each environment deployed by a branch it checks that the service
    principal signs in, in the tenant `environments.yml` gives, that it
    finds the workspace, that the environment connected to Git is on its
@@ -123,6 +134,7 @@ and `deploy.py`, and the pipelines of one platform. The rest can go:
 | `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
 | `scripts/export_apps.py` | no app from the workspace connected to Git |
 | `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
+| `scripts/init.py`, `scripts/init_platform.py` | once set up, if you will not run `doctor` or add an environment again |
 | `tests/` | you write no test; the CI and the deploy skip it while it holds none |
 
 Keep `scripts/tests/` and `template-quality.yml`, without its condition on
@@ -581,7 +593,18 @@ nothing.
 | Cache | `Cache@2`: uv, npm | uv, `node_modules` of the apps |
 | Pull request check | a Build Validation policy with `ci.yml` | the required status `check` |
 
-In Azure DevOps, create both pipelines from **Existing Azure Pipelines
+`init.py platform` makes all of this but the checks of Azure DevOps:
+
+| | Azure DevOps | GitHub Actions |
+| :--- | :--- | :--- |
+| Branches that deploy | made from the default branch when missing | the same |
+| Credentials | the variable group `fabric-<environment>`, `FAB-CLIENT-SECRET` as a secret | the three secrets of the environment |
+| Environments | made, without checks: add Exclusive Lock and Approval by hand | made, with you as required reviewer when you answer yes (the default for a name with `prod`) |
+| Pipelines | `continuous-integration` and `continuous-deployment`, allowed to use the groups and environments | (the workflows) |
+| Pull request check | Build Validation with `ci.yml` on each branch that deploys | protection with a pull request and the `check` status (a private repository needs GitHub Pro, Team or Enterprise) |
+
+It never sends a secret as an argument or prints one. By hand: in Azure
+DevOps, create both pipelines from **Existing Azure Pipelines
 YAML file**. Allow `deploy` to use the variable groups and the
 environments, or **Permit** them on the first run; until then, a run fails
 with "Variable group was not found or is not authorized for use". In

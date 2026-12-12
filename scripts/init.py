@@ -54,6 +54,7 @@ import yaml
 from dotenv import dotenv_values
 
 import common
+import init_platform
 from environments import (
     CONFIG,
     GUID,
@@ -1088,6 +1089,54 @@ def doctor(
     return 1 if failed else 0
 
 
+# The platform ---------------------------------------------------------------
+
+
+def platform_of(root: Path = ROOT) -> str:
+    """github or azure: the pipelines the repository holds, or its remote."""
+    has_github = (root / ".github" / "workflows" / "deploy.yml").is_file()
+    has_azure = (root / "azure-pipelines" / "deploy.yml").is_file()
+    if has_github != has_azure:
+        return "github" if has_github else "azure"
+    url = init_platform.remote_url(root)
+    return "github" if "github.com" in url else "azure"
+
+
+def run_platform(
+    kind: str | None,
+    dry_run: bool,
+    yes: bool,
+    ask: Prompter,
+    root: Path = ROOT,
+) -> int:
+    """The platform step, with the answers of the person."""
+    checks, environments = check_repository(root)
+    failed = [c for c in checks if c.status == "fail"]
+    if failed or not environments:
+        raise SystemExit(
+            "Fix the repository first:\n"
+            + "\n".join(f"  {c.name}: {c.detail}" for c in failed)
+        )
+
+    def reviewer(environment: Environment) -> bool:
+        default = "prod" in environment.name
+        if yes or dry_run:
+            return default
+        return ask.yes(
+            f"Require your approval to deploy to {environment.name}?", default
+        )
+
+    return init_platform.platform(
+        kind or platform_of(root),
+        environments,
+        dry_run,
+        confirm=(lambda _: True) if yes else (lambda q: ask.yes(q, False)),
+        ask_reviewer=reviewer,
+        say=ask.say,
+        root=root,
+    )
+
+
 # The command ----------------------------------------------------------------
 
 
@@ -1114,10 +1163,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="also run deploy.py --plan for each environment",
     )
+    make = steps.add_parser(
+        "platform",
+        help="make the branches, environments, secrets and pipelines",
+    )
+    make.add_argument(
+        "--platform",
+        choices=("github", "azure"),
+        help="where the pipelines run (default: what the repository holds)",
+    )
+    make.add_argument(
+        "--dry-run", action="store_true", help="show, change nothing"
+    )
+    make.add_argument(
+        "--yes",
+        action="store_true",
+        help="change without asking; reviewers only on names with prod",
+    )
     args = parser.parse_args(argv)
     if args.step == "doctor":
         return doctor(args.environment, args.plan)
     ask = Prompter()
+    if args.step == "platform":
+        return run_platform(args.platform, args.dry_run, args.yes, ask)
     if args.answers:
         answers = from_answers(args.answers.read_text(encoding="utf-8-sig"))
     else:
