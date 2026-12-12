@@ -54,6 +54,7 @@ import yaml
 from dotenv import dotenv_values
 
 import common
+import init_fabric
 import init_platform
 from environments import (
     CONFIG,
@@ -697,50 +698,25 @@ def _relative(path: Path, root: Path) -> str:
 
 
 def next_steps(setup: Setup, environments: Sequence[Environment]) -> str:
-    """What is left to do by hand, after repo."""
-    deployed = [e for e in environments if e.branches]
-    lines = ["Next steps:"]
-    if setup.platform == "github":
-        lines.append(
-            "- GitHub: one environment per name (Settings > Environments): "
-            + ", ".join(e.name for e in deployed)
-            + "; each with the secrets FAB_TENANT_ID, FAB_CLIENT_ID and "
-            "FAB_CLIENT_SECRET of its service principal, and required "
-            "reviewers on production."
-        )
-        lines.append(
-            "- Protect the branches that deploy with a required pull "
-            "request and the check status."
-        )
-    else:
-        lines.append(
-            "- Azure DevOps: one variable group per environment, "
-            + ", ".join(f"fabric-{e.name}" for e in deployed)
-            + ", with FAB-TENANT-ID, FAB-CLIENT-ID and FAB-CLIENT-SECRET "
-            "(a secret); one environment of the same names, with an "
-            "Exclusive Lock check, and an approval on production."
-        )
-        lines.append(
-            "- Create the pipelines ci.yml and deploy.yml from Existing "
-            "Azure Pipelines YAML file; ci.yml as Build Validation of the "
-            "branches that deploy."
-        )
-    lines.append(
-        "- Each service principal: a Contributor of its workspace (the "
-        "owner of its apps), in the security group the Fabric admin lets "
-        "use the APIs; a user of the cloud connections of its models."
-    )
+    """What is left to do, after repo."""
+    signed = "gh auth login" if setup.platform == "github" else "az login"
+    lines = [
+        "Next steps:",
+        "- Put each environment's credentials in .env.<environment> (see "
+        ".env.example), and push the repository.",
+        "- Make the workspaces ready, signed in with az login: "
+        "uv run python scripts/init.py fabric",
+    ]
     if setup.git_connected:
         lines.append(
-            "- Connect the Git environment's workspace to its branch, on "
-            f"the {GIT_FOLDER} folder, commit its items, then run "
-            "uv run python scripts/setup_git_credentials.py."
+            "- Commit the items of the workspace connected to Git, if it "
+            "held some, from Source control."
         )
-    lines.append(
-        "- Put each environment's credentials in .env.<environment> "
-        "(see .env.example) and check: uv run python scripts/init.py "
-        "doctor --plan"
-    )
+    lines += [
+        f"- Make the pipelines and their settings, signed in with {signed}: "
+        "uv run python scripts/init.py platform",
+        "- Check everything: uv run python scripts/init.py doctor --plan",
+    ]
     return "\n".join(lines)
 
 
@@ -1110,13 +1086,7 @@ def run_platform(
     root: Path = ROOT,
 ) -> int:
     """The platform step, with the answers of the person."""
-    checks, environments = check_repository(root)
-    failed = [c for c in checks if c.status == "fail"]
-    if failed or not environments:
-        raise SystemExit(
-            "Fix the repository first:\n"
-            + "\n".join(f"  {c.name}: {c.detail}" for c in failed)
-        )
+    environments = ready_environments(root)
 
     def reviewer(environment: Environment) -> bool:
         default = "prod" in environment.name
@@ -1132,6 +1102,82 @@ def run_platform(
         dry_run,
         confirm=(lambda _: True) if yes else (lambda q: ask.yes(q, False)),
         ask_reviewer=reviewer,
+        say=ask.say,
+        root=root,
+    )
+
+
+# The workspaces -------------------------------------------------------------
+
+
+def ready_environments(root: Path = ROOT) -> list[Environment]:
+    """The environments of a repository fit to set up; exits otherwise."""
+    checks, environments = check_repository(root)
+    failed = [c for c in checks if c.status == "fail"]
+    if failed or not environments:
+        raise SystemExit(
+            "Fix the repository first:\n"
+            + "\n".join(f"  {c.name}: {c.detail}" for c in failed)
+        )
+    return environments
+
+
+def ask_capacity(
+    ask: Prompter,
+    environment: Environment,
+    capacities: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """The capacity of a new workspace, by number; blank for Pro."""
+    ask.say(
+        f"The capacities you may use, for the workspace of {environment.name}:"
+    )
+    for number, capacity in enumerate(capacities, 1):
+        ask.say(
+            f"  {number}. {capacity.get('displayName')} "
+            f"({capacity.get('sku')}, {capacity.get('region')})"
+        )
+    numbers = [str(n) for n in range(1, len(capacities) + 1)]
+    answer = ask.text(
+        "Its capacity (a number; blank for Pro)",
+        required=False,
+        check=lambda a: (
+            None if a in numbers else f"One of {', '.join(numbers)}."
+        ),
+    )
+    return str(capacities[int(answer) - 1]["id"]) if answer else None
+
+
+def run_fabric(
+    only: str | None,
+    dry_run: bool,
+    yes: bool,
+    ask: Prompter,
+    root: Path = ROOT,
+) -> int:
+    """The fabric step, with the answers of the person."""
+    environments = [
+        e for e in ready_environments(root) if only is None or e.name == only
+    ]
+    if not environments:
+        raise SystemExit(f"No environment {only} in {CONFIG.name}.")
+
+    def choose(
+        environment: Environment, capacities: list[dict[str, Any]]
+    ) -> str | None:
+        kept = init_fabric.local_capacity(environment.name, root)
+        if kept is not None:
+            return None if kept == "none" else kept
+        if yes or dry_run or not capacities:
+            return None
+        chosen = ask_capacity(ask, environment, capacities)
+        init_fabric.save_capacity(environment.name, chosen, root)
+        return chosen
+
+    return init_fabric.fabric(
+        environments,
+        dry_run,
+        confirm=(lambda _: True) if yes else (lambda q: ask.yes(q, False)),
+        choose_capacity=choose,
         say=ask.say,
         root=root,
     )
@@ -1180,12 +1226,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="change without asking; reviewers only on names with prod",
     )
+    ready = steps.add_parser(
+        "fabric",
+        help="make the workspaces, roles, Git connection and connections",
+    )
+    ready.add_argument("--environment", help="only this environment")
+    ready.add_argument(
+        "--dry-run", action="store_true", help="show, change nothing"
+    )
+    ready.add_argument(
+        "--yes",
+        action="store_true",
+        help="change without asking; a new workspace takes the capacity "
+        f"of {init_fabric.LOCAL}, or none",
+    )
     args = parser.parse_args(argv)
     if args.step == "doctor":
         return doctor(args.environment, args.plan)
     ask = Prompter()
     if args.step == "platform":
         return run_platform(args.platform, args.dry_run, args.yes, ask)
+    if args.step == "fabric":
+        return run_fabric(args.environment, args.dry_run, args.yes, ask)
     if args.answers:
         answers = from_answers(args.answers.read_text(encoding="utf-8-sig"))
     else:

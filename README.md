@@ -49,7 +49,8 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
-├── scripts/init.py                   sets up a new repository (repo, platform), and checks it (doctor)
+├── scripts/init.py                   sets up a new repository (repo, fabric, platform), and checks it (doctor)
+├── scripts/init_fabric.py            the fabric step: workspaces, roles, Git connection, connections
 ├── scripts/init_platform.py          the platform step: branches, environments, secrets, pipelines
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
@@ -87,31 +88,56 @@ compares no workspace, and a change to the workspace installs no Node.js.
    `environments.yml` by hand instead, see
    [The environments](#the-environments). Give `valueSet` only if the
    workspace has a variable library with a value set of that exact name.
-3. **Connect dev to Git** (Workspace settings > Git integration) on
-   `develop`, with `fabric-workspace` as the Git folder.
-4. **Commit the items of dev** from **Source control** in the workspace.
-   Fabric writes one folder per item into `fabric-workspace/`.
-5. **Give the service principal Git credentials on dev**, so that a run
-   of `develop` can update it from Git:
-   `uv run python scripts/setup_git_credentials.py` (see
-   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).
-6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
-   [Fabric Apps](#fabric-apps)).
-7. **Prepare the credentials and connections** listed in
+3. **Prepare the credentials and connections** listed in
    [Before you start](#before-you-start), and put the credentials of each
    environment in `.env.<environment>`, as `.env.example` (Git ignores
    them). Paste only the values of the service principal of that
-   environment, and take care with the data of clients.
-8. **Make the pipelines and their settings:**
+   environment, and take care with the data of clients. Push the
+   repository.
+4. **Make the workspaces ready:** `uv run python scripts/init.py fabric`,
+   signed in with `az login` (`az login --tenant <tenant>` for each other
+   tenant) as someone who may create workspaces and manage their access.
+   For each environment it shows what is in place and what it would do,
+   and does it once you confirm:
+   - makes the workspace when missing, on the capacity you choose by
+     number (blank for Pro; the answer is kept in `init.local.yml`, which
+     Git ignores); a workspace that exists stays where it is;
+   - makes the service principal of `.env.<environment>` a Contributor of
+     it, unless it has a higher role;
+   - connects the workspace of the environment connected to Git to the
+     repository, on its branch and `fabric-workspace`, with your account:
+     a new workspace takes the items of the branch, and one that holds
+     items keeps them; on GitHub it needs a GitHub source control
+     connection of yours to the repository. Then it gives the service
+     principal its own Git credentials, as
+     [Git credentials of the service principal](#git-credentials-of-the-service-principal)
+     tells;
+   - makes the service principal a user of each connection of
+     `connections`;
+   - reads the tenant settings the pipelines depend on, when you are a
+     Fabric administrator.
+
+   What it cannot do it lists under **Left to you**: a connection to
+   create, a setting of the tenant to enable, a workspace whose roles you
+   may not change. It can run again, and `--dry-run` only shows. By hand
+   instead: connect dev to Git (Workspace settings > Git integration) on
+   `develop` with `fabric-workspace` as the Git folder, and run
+   `uv run python scripts/setup_git_credentials.py`.
+5. **Commit the items of dev** from **Source control** in the workspace,
+   when it held items before: Fabric writes one folder per item into
+   `fabric-workspace/`.
+6. **Add the apps**, if any, to `apps/` and `environments.yml` (see
+   [Fabric Apps](#fabric-apps)).
+7. **Make the pipelines and their settings:**
    `uv run python scripts/init.py platform`, signed in with `gh auth login`
-   (GitHub) or `az login` (Azure DevOps), after pushing the repository. It
+   (GitHub) or `az login` (Azure DevOps). It
    shows what is in place and what it would make, and makes it once you
    confirm (see [Deploy from CI](#deploy-from-ci)); `--dry-run` only shows.
    It can run again: it leaves what exists as it is, and sets the secrets
    again from `.env.<environment>`. An environment without that file gets
    everything but its secrets, and a variable group linked to a Key Vault
    is left as it is.
-9. **Check everything** before the first run:
+8. **Check everything** before the first run:
    `uv run python scripts/init.py doctor --plan`.
    For each environment deployed by a branch it checks that the service
    principal signs in, in the tenant `environments.yml` gives, that it
@@ -134,7 +160,7 @@ and `deploy.py`, and the pipelines of one platform. The rest can go:
 | `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
 | `scripts/export_apps.py` | no app from the workspace connected to Git |
 | `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
-| `scripts/init.py`, `scripts/init_platform.py` | once set up, if you will not run `doctor` or add an environment again |
+| `scripts/init.py`, `init_fabric.py`, `init_platform.py` | once set up, if you will not run `doctor` or add an environment again |
 | `tests/` | you write no test; the CI and the deploy skip it while it holds none |
 
 Keep `scripts/tests/` and `template-quality.yml`, without its condition on
