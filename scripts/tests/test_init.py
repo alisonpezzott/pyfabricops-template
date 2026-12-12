@@ -11,6 +11,7 @@ import yaml
 
 import common
 import init
+import init_identity
 from environments import parse
 
 TENANT_A = "11111111-1111-1111-1111-111111111111"
@@ -370,6 +371,16 @@ def test_a_tenant_must_be_an_id() -> None:
 
 
 # doctor ---------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def no_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """doctor reads no secret expiry from Entra in these tests."""
+
+    def refused(tenant: str | None) -> str:
+        raise SystemExit("Sign in first")
+
+    monkeypatch.setattr(init_identity, "graph_token", refused)
 
 
 @pytest.fixture

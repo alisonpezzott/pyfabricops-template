@@ -49,7 +49,8 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
-├── scripts/init.py                   sets up a new repository (repo, fabric, platform), and checks it (doctor)
+├── scripts/init.py                   sets up a new repository (repo, identity, fabric, platform), checks it (doctor), rotates secrets
+├── scripts/init_identity.py          the identity and rotate steps: service principals and their secrets
 ├── scripts/init_fabric.py            the fabric step: workspaces, roles, Git connection, connections
 ├── scripts/init_platform.py          the platform step: branches, environments, secrets, pipelines
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
@@ -88,12 +89,29 @@ compares no workspace, and a change to the workspace installs no Node.js.
    `environments.yml` by hand instead, see
    [The environments](#the-environments). Give `valueSet` only if the
    workspace has a variable library with a value set of that exact name.
-3. **Prepare the credentials and connections** listed in
-   [Before you start](#before-you-start), and put the credentials of each
-   environment in `.env.<environment>`, as `.env.example` (Git ignores
-   them). Paste only the values of the service principal of that
-   environment, and take care with the data of clients. Push the
-   repository.
+3. **Push the repository, and make the service principals:**
+   `uv run python scripts/init.py identity`, signed in with `az login`
+   (`az login --tenant <tenant>` for each other tenant). For each tenant
+   of `environments.yml` it shows what is in place and what it would do,
+   and does it once you confirm:
+   - registers one application, `fabric-deploy-<repository>`, with no API
+     permission, and its service principal, with you as its owner;
+   - makes one client secret per environment, valid for 12 months
+     (`--months`), and writes it straight to `.env.<environment>`, which
+     Git ignores: no secret is shown;
+   - adds the service principal to the security group you name, the one
+     the Fabric administrator allows to call the Fabric APIs (kept in
+     `init.local.yml`, with the ID of the application).
+
+   An environment whose `.env.<environment>` already holds credentials
+   keeps them. For a tenant where you may not register applications, or
+   cannot sign in, it writes `handoff/identity-<environments>.md` instead
+   (Git ignores it), with the `az` commands for the IT of that tenant;
+   `--handoff` writes it for every tenant. The secrets come back through
+   a one-time link, never by e-mail, chat or a ticket, and go in
+   `.env.<environment>` as `.env.example` shows. Paste only the values of
+   that environment, and take care with the data of clients. Prepare the
+   connections listed in [Before you start](#before-you-start).
 4. **Make the workspaces ready:** `uv run python scripts/init.py fabric`,
    signed in with `az login` (`az login --tenant <tenant>` for each other
    tenant) as someone who may create workspaces and manage their access.
@@ -140,8 +158,8 @@ compares no workspace, and a change to the workspace installs no Node.js.
 8. **Check everything** before the first run:
    `uv run python scripts/init.py doctor --plan`.
    For each environment deployed by a branch it checks that the service
-   principal signs in, in the tenant `environments.yml` gives, that it
-   finds the workspace, that the environment connected to Git is on its
+   principal signs in, in the tenant `environments.yml` gives, when its
+   secret expires (a warning 30 days before), that it finds the workspace, that the environment connected to Git is on its
    branch and folder with Git credentials, and what `deploy.py --plan`
    would send to the others. It changes nothing and prints no secret.
 
@@ -160,7 +178,7 @@ and `deploy.py`, and the pipelines of one platform. The rest can go:
 | `scripts/deploy_app.py`, `apps/` | no app from a Rayfin project |
 | `scripts/export_apps.py` | no app from the workspace connected to Git |
 | `scripts/setup_git_credentials.py` | no environment connected to Git, or once it has run |
-| `scripts/init.py`, `init_fabric.py`, `init_platform.py` | once set up, if you will not run `doctor` or add an environment again |
+| `scripts/init.py`, `init_identity.py`, `init_fabric.py`, `init_platform.py` | once set up, if you will not run `doctor`, rotate a secret or add an environment again |
 | `tests/` | you write no test; the CI and the deploy skip it while it holds none |
 
 Keep `scripts/tests/` and `template-quality.yml`, without its condition on
@@ -170,6 +188,26 @@ the repository, if you change the scripts and want them checked.
 items. Fabric Git integration ignores it, and so does the script. A
 repository with no item in `fabric-workspace/` deploys no workspace, and
 one with no `apps/<name>/package.json` deploys no app.
+
+### Rotate a secret
+
+A secret expires, and the pipelines of its environment stop on that day.
+`uv run python scripts/init.py doctor` tells when each one does. Before
+then, signed in with `az login` as an owner of the application (or an
+Application Administrator):
+
+```bash
+uv run python scripts/init.py rotate --environment prod
+```
+
+It makes a new secret, waits until Entra accepts it, writes it to
+`.env.prod`, sets it in the platform (the GitHub environment, or the
+`fabric-prod` variable group), and checks that it signs in and reaches
+the workspace. Only then does it remove the old secret. When a step
+fails, the old secret still works: fix what failed (a variable group
+linked to a Key Vault takes the new secret by hand), then run it again
+with `--remove-old`, which only removes the old one. `--dry-run` only
+shows.
 
 ## What can go in `fabric-workspace/`
 
@@ -328,6 +366,11 @@ tenant:
       branch: main
       tenant: <tenant-of-client-b>
   ```
+
+  `init.py identity` makes one application in each tenant, signed in to
+  it, or writes a handoff for the IT of a client whose tenant you cannot
+  sign in to; each secret then has its own date, and `rotate` replaces
+  one at a time.
 
 - **dev in one tenant, prod in another.** The items must then hold no ID
   of dev: the repository has no environment connected to Git, and Power BI
@@ -534,9 +577,9 @@ workspace should have.
   version may change behavior, so move to one on purpose with `uv lock
   --upgrade-package pyfabricops`.
 - **Node.js 20, 22 or 24**, only for the apps.
-- **A service principal per environment** (or one for all, without apps
-  and within one tenant), allowed to call the Fabric and Power BI APIs by
-  the tenant settings, Contributor of each workspace it deploys to, able to
+- **A service principal per tenant, with a secret per environment**
+  (`init.py identity` makes them), allowed to call the Fabric and Power BI
+  APIs by the tenant settings, Contributor of each workspace it deploys to, able to
   read the items of dev when dev is connected to Git, and with Git
   credentials of its own on dev (see
   [Git credentials of the service principal](#git-credentials-of-the-service-principal)).

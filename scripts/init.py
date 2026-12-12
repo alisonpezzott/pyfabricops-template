@@ -23,13 +23,21 @@ branch, its service principal and workspace, with the credentials of
 ``.env.<environment>`` (or ``.env``): that they authenticate, in the
 tenant the environment names, that the workspace is found, and that the
 environment connected to Git is on its branch and folder, with Git
-credentials. ``--plan`` also runs ``deploy.py --plan`` for the others. It
-changes nothing.
+credentials, and when its secret expires. ``--plan`` also runs
+``deploy.py --plan`` for the others. It changes nothing.
+
+``identity`` makes the service principals in Entra (init_identity.py),
+``fabric`` the workspaces (init_fabric.py), ``platform`` the pipelines
+(init_platform.py), and ``rotate`` replaces the secret of an environment.
 
 ::
 
     uv run python scripts/init.py repo [--answers FILE] [--dry-run] [--yes]
+    uv run python scripts/init.py identity [--handoff] [--dry-run] [--yes]
+    uv run python scripts/init.py fabric [--environment ENV] [--dry-run]
+    uv run python scripts/init.py platform [--dry-run] [--yes]
     uv run python scripts/init.py doctor [--environment ENV] [--plan]
+    uv run python scripts/init.py rotate --environment ENV [--remove-old]
 
 No secret is asked for, written or printed: the credentials stay in the
 ``.env`` files, which Git ignores.
@@ -55,6 +63,7 @@ from dotenv import dotenv_values
 
 import common
 import init_fabric
+import init_identity
 import init_platform
 from environments import (
     CONFIG,
@@ -702,8 +711,11 @@ def next_steps(setup: Setup, environments: Sequence[Environment]) -> str:
     signed = "gh auth login" if setup.platform == "github" else "az login"
     lines = [
         "Next steps:",
-        "- Put each environment's credentials in .env.<environment> (see "
-        ".env.example), and push the repository.",
+        "- Push the repository.",
+        "- Make a service principal per tenant, its secrets in "
+        ".env.<environment>, signed in with az login: uv run python "
+        "scripts/init.py identity (or put credentials you have there, see "
+        ".env.example)",
         "- Make the workspaces ready, signed in with az login: "
         "uv run python scripts/init.py fabric",
     ]
@@ -965,6 +977,8 @@ def check_environment(
             "matches" if environment.tenant else "not given: not checked",
         )
     )
+    status, detail = init_identity.secret_expiry(where, values, root)
+    checks.append(Check(where, "secret", status, detail))
     with using(values):
         try:
             token = common.fabric_token().value
@@ -1183,6 +1197,111 @@ def run_fabric(
     )
 
 
+# The service principals -----------------------------------------------------
+
+
+def run_identity(
+    dry_run: bool,
+    yes: bool,
+    handoff: bool,
+    months: int,
+    ask: Prompter,
+    root: Path = ROOT,
+) -> int:
+    """The identity step, with the answers of the person."""
+    environments = ready_environments(root)
+
+    def choose(tenant: str, members: Sequence[Environment]) -> str | None:
+        kept = init_identity.local_tenant(tenant, root).get("group")
+        if kept:
+            return None if kept == "none" else str(kept)
+        if yes or dry_run:
+            return None
+        names = ", ".join(e.name for e in members)
+        answer = ask.text(
+            "Security group the Fabric administrator allows to call the "
+            f"Fabric APIs, in the tenant of {names} (name or ID; blank: "
+            "none)",
+            required=False,
+        )
+        init_fabric.remember("tenants", tenant, root, group=answer or "none")
+        return answer or None
+
+    return init_identity.identity(
+        environments,
+        dry_run,
+        confirm=(lambda _: True) if yes else (lambda q: ask.yes(q, False)),
+        choose_group=choose,
+        say=ask.say,
+        root=root,
+        months=months,
+        handoff=handoff,
+    )
+
+
+def platform_update(
+    root: Path = ROOT,
+) -> Callable[[Environment, Mapping[str, str]], str] | None:
+    """What puts new credentials in the platform, if it can be told."""
+    try:
+        kind = platform_of(root)
+    except SystemExit:
+        return None
+
+    def update(environment: Environment, values: Mapping[str, str]) -> str:
+        if not environment.branches:
+            return "no branch deploys it: no secret to set"
+        return init_platform.update_secrets(
+            kind, environment.name, values, root
+        )
+
+    return update
+
+
+def run_rotate(
+    name: str,
+    dry_run: bool,
+    yes: bool,
+    remove_old: bool,
+    months: int,
+    ask: Prompter,
+    root: Path = ROOT,
+) -> int:
+    """The rotate step, with the answers of the person."""
+    found = [e for e in ready_environments(root) if e.name == name]
+    if not found:
+        raise SystemExit(f"No environment {name} in {CONFIG.name}.")
+
+    def verify(environment: Environment) -> bool:
+        checks = check_environment(environment, False, root)
+        for check in checks:
+            if check.status == "fail":
+                ask.say(f"  {check.name}: {common.hide(check.detail)}")
+        return all(c.status != "fail" for c in checks)
+
+    return init_identity.rotate(
+        found[0],
+        dry_run,
+        confirm=(lambda _: True) if yes else (lambda q: ask.yes(q, False)),
+        update_platform=platform_update(root),
+        verify=verify,
+        say=ask.say,
+        root=root,
+        months=months,
+        remove_old=remove_old,
+    )
+
+
+def months(text: str) -> int:
+    """The months a new secret lasts."""
+    value = int(text)
+    if not 1 <= value <= init_identity.MAX_MONTHS:
+        raise argparse.ArgumentTypeError(
+            f"from 1 to {init_identity.MAX_MONTHS}"
+        )
+    return value
+
+
 # The command ----------------------------------------------------------------
 
 
@@ -1240,6 +1359,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="change without asking; a new workspace takes the capacity "
         f"of {init_fabric.LOCAL}, or none",
     )
+    who = steps.add_parser(
+        "identity",
+        help="make a service principal per tenant and a secret per "
+        "environment, or a handoff for its IT",
+    )
+    who.add_argument(
+        "--handoff",
+        action="store_true",
+        help="write the handoff of each tenant, change nothing in Entra",
+    )
+    who.add_argument(
+        "--months",
+        type=months,
+        default=init_identity.MONTHS,
+        help="how long a new secret lasts (default: %(default)s)",
+    )
+    who.add_argument(
+        "--dry-run", action="store_true", help="show, change nothing"
+    )
+    who.add_argument(
+        "--yes", action="store_true", help="change without asking"
+    )
+    turn = steps.add_parser(
+        "rotate", help="replace the secret of an environment"
+    )
+    turn.add_argument("--environment", required=True)
+    turn.add_argument(
+        "--months",
+        type=months,
+        default=init_identity.MONTHS,
+        help="how long the new secret lasts (default: %(default)s)",
+    )
+    turn.add_argument(
+        "--remove-old",
+        action="store_true",
+        help="only remove the secrets the last rotation left",
+    )
+    turn.add_argument(
+        "--dry-run", action="store_true", help="show, change nothing"
+    )
+    turn.add_argument(
+        "--yes", action="store_true", help="change without asking"
+    )
     args = parser.parse_args(argv)
     if args.step == "doctor":
         return doctor(args.environment, args.plan)
@@ -1248,6 +1410,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_platform(args.platform, args.dry_run, args.yes, ask)
     if args.step == "fabric":
         return run_fabric(args.environment, args.dry_run, args.yes, ask)
+    if args.step == "identity":
+        return run_identity(
+            args.dry_run, args.yes, args.handoff, args.months, ask
+        )
+    if args.step == "rotate":
+        return run_rotate(
+            args.environment,
+            args.dry_run,
+            args.yes,
+            args.remove_old,
+            args.months,
+            ask,
+        )
     if args.answers:
         answers = from_answers(args.answers.read_text(encoding="utf-8-sig"))
     else:

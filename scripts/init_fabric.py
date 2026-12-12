@@ -65,12 +65,12 @@ SETTINGS = {
 # Fabric, as the person who runs the step ------------------------------------
 
 
-def operator_token(tenant: str | None) -> str:
-    """A token of the az sign-in for Fabric, in a tenant if given."""
+def operator_token(tenant: str | None, resource: str = FABRIC_RESOURCE) -> str:
+    """A token of the az sign-in for a resource, in a tenant if given."""
     az = shutil.which("az")
     if az is None:
         raise SystemExit("az is not installed, or not on the PATH.")
-    args = [az, "account", "get-access-token", "--resource", FABRIC_RESOURCE]
+    args = [az, "account", "get-access-token", "--resource", resource]
     if tenant:
         args += ["--tenant", tenant]
     process = subprocess.run(
@@ -82,7 +82,7 @@ def operator_token(tenant: str | None) -> str:
     token = process.stdout.strip()
     if process.returncode != 0 or not token:
         where = f" --tenant {tenant}" if tenant else ""
-        raise SystemExit(f"Sign in to Fabric first: az login{where}.")
+        raise SystemExit(f"Sign in first: az login{where}.")
     common.keep_secret(token)
     return token
 
@@ -211,17 +211,22 @@ def local_capacity(name: str, root: Path = ROOT) -> str | None:
     return str(value) if value else None
 
 
-def save_capacity(name: str, capacity: str | None, root: Path = ROOT) -> None:
-    """Keep the capacity of an environment in init.local.yml."""
+def remember(section: str, key: str, root: Path = ROOT, **values: str) -> None:
+    """Keep answers of an environment or a tenant in init.local.yml."""
     local = read_local(root)
-    environments = local.setdefault("environments", {})
-    entry = environments.setdefault(name, {})
-    entry["capacity"] = capacity or "none"
+    entries = local.setdefault(section, {})
+    entry = entries.setdefault(key, {})
+    entry.update(values)
     (root / LOCAL).write_text(
         "# The answers of init.py that stay out of Git.\n"
         + yaml.safe_dump(local, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
+
+
+def save_capacity(name: str, capacity: str | None, root: Path = ROOT) -> None:
+    """Keep the capacity of an environment in init.local.yml."""
+    remember("environments", name, root, capacity=capacity or "none")
 
 
 # The Git repository of the workspace connected to Git -----------------------
@@ -843,6 +848,18 @@ def fabric(
     found = [common.hide(f) for p in plans for f in p.found] + settings_found
     left = [common.hide(f) for p in plans for f in p.left] + settings_left
     actions = [a for p in plans for a in p.actions]
+    return finish(found, actions, left, dry_run, confirm, say)
+
+
+def finish(
+    found: Sequence[str],
+    actions: Sequence[Action],
+    left: Sequence[str],
+    dry_run: bool,
+    confirm: Callable[[str], bool],
+    say: Callable[[str], None],
+) -> int:
+    """Tell what a step found and would do, and do it once confirmed."""
     if found:
         say("In place:")
         say("\n".join(f"  {item}" for item in found))

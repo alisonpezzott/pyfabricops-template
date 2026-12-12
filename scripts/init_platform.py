@@ -456,6 +456,32 @@ def _value(content: Any) -> list[dict[str, Any]]:
     return []
 
 
+def group_body(
+    group_name: str,
+    values: Mapping[str, str],
+    project_id: str,
+    where: AzureRepository,
+) -> dict[str, Any]:
+    """A variable group of the credentials, the secret marked as one."""
+    return {
+        "name": group_name,
+        "type": "Vsts",
+        "variables": {
+            key.replace("_", "-"): {
+                "value": value,
+                "isSecret": key == "FAB_CLIENT_SECRET",
+            }
+            for key, value in values.items()
+        },
+        "variableGroupProjectReferences": [
+            {
+                "name": group_name,
+                "projectReference": {"id": project_id, "name": where.project},
+            }
+        ],
+    }
+
+
 def azure_actions(
     ado: AzureDevOps,
     environments: Sequence[Environment],
@@ -550,26 +576,7 @@ def azure_actions(
                 values: Mapping[str, str] = values,
                 existing: Mapping[str, Any] | None = group,
             ) -> str:
-                body = {
-                    "name": group_name,
-                    "type": "Vsts",
-                    "variables": {
-                        key.replace("_", "-"): {
-                            "value": value,
-                            "isSecret": key == "FAB_CLIENT_SECRET",
-                        }
-                        for key, value in values.items()
-                    },
-                    "variableGroupProjectReferences": [
-                        {
-                            "name": group_name,
-                            "projectReference": {
-                                "id": project_id,
-                                "name": where.project,
-                            },
-                        }
-                    ],
-                }
+                body = group_body(group_name, values, project_id, where)
                 if existing:
                     ok, made = ado.call(
                         "PUT",
@@ -766,6 +773,54 @@ def azure_actions(
             )
         )
     return actions, found
+
+
+# A new secret ---------------------------------------------------------------
+
+
+def update_secrets(
+    kind: str,
+    name: str,
+    values: Mapping[str, str],
+    root: Path = ROOT,
+    hub: GitHub | None = None,
+    ado: AzureDevOps | None = None,
+) -> str:
+    """Put new credentials of an environment in the platform."""
+    url = remote_url(root)
+    if kind == "github":
+        hub = hub or GitHub(github_repository(url))
+        for secret in GITHUB_SECRETS:
+            hub.set_secret(name, secret, values[secret])
+        return f"the secrets of the GitHub environment {name}"
+    ado = ado or AzureDevOps(azure_repository(url), az_token())
+    where = ado.where
+    ok, repository = ado.call(
+        "GET", f"git/repositories/{urllib.parse.quote(where.repository)}"
+    )
+    if not ok:
+        raise RuntimeError(f"cannot read the repository {where.repository}")
+    group_name = f"fabric-{name}"
+    ok, groups = ado.call("GET", "distributedtask/variablegroups")
+    group = {g["name"]: g for g in _value(groups)}.get(group_name)
+    if group is None:
+        raise RuntimeError(
+            f"no variable group {group_name}: run init.py platform"
+        )
+    if group.get("type") == "AzureKeyVault":
+        raise RuntimeError(
+            f"{group_name} is linked to a Key Vault: put the new secret in it"
+        )
+    ok, made = ado.call(
+        "PUT",
+        f"distributedtask/variablegroups/{group['id']}",
+        group_body(
+            group_name, values, str(repository["project"]["id"]), where
+        ),
+    )
+    if not ok:
+        raise RuntimeError(common.hide(str(made)))
+    return f"the variable group {group_name}"
 
 
 # The step -------------------------------------------------------------------

@@ -11,6 +11,9 @@
 # and its answers that stay out of Git, such as the capacity of a workspace.
 environments.yml.bak
 init.local.yml
+# What init.py identity writes for the IT of a tenant: no secret, but the
+# IDs of the tenant.
+handoff/
 # What the scripts and their checks make locally.
 .venv/
 __pycache__/
