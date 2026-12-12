@@ -53,7 +53,10 @@ steps:
     displayName: environments.yml
 
   # Exit code 5: pytest found no test, as when tests/ holds none.
-  - script: uv run --no-sync pytest -q tests || [ $? -eq 5 ]
+  - script: |
+      if [ -d tests ]; then
+        uv run --no-sync pytest -q tests || [ $? -eq 5 ]
+      fi
     displayName: Tests of tests/
 
   - script: |

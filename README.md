@@ -49,6 +49,7 @@ compares no workspace, and a change to the workspace installs no Node.js.
 ├── scripts/environments.py           reads environments.yml, tells the environments of a branch
 ├── scripts/resolve.py                tells a pipeline run what changed, and where to deploy it
 ├── scripts/common.py                 credentials, tenant check, logs without secrets
+├── scripts/init.py                   sets up a new repository (repo), and checks it (doctor)
 ├── scripts/setup_git_credentials.py  gives the service principal Git credentials on dev, once
 ├── scripts/export_apps.py            writes the Fabric Apps of dev into fabric-workspace/
 ├── scripts/tests/                    the tests of the scripts, for the template
@@ -74,12 +75,17 @@ compares no workspace, and a change to the workspace installs no Node.js.
      of this repository, then create `develop` from `main`. Importing a
      private repository asks for a personal access token with read access
      to it.
-2. **Fill in `environments.yml`.** Replace `workspace-name-or-id-dev` and
-   `workspace-name-or-id-prod` with the name or ID of each workspace, and
-   give each environment its `tenant`. Keep `gitConnected: true` on dev.
-   Uncomment `valueSet` in `defaults` only if the workspace has a variable
-   library with a value set of that exact name (see
-   [The environments](#the-environments)).
+2. **Answer `init.py repo`:** `uv run python scripts/init.py repo`. It
+   asks for the platform, the environments (workspace, branch and tenant of
+   each; one more per client on the same branch), the value set and the
+   apps, then writes `environments.yml`, lists the environments in the
+   Azure DevOps pipeline, and deletes what the answers leave unused (see
+   [What to keep](#what-to-keep)) once you confirm. It calls nothing
+   outside the repository; `--dry-run` only shows what it would do, and
+   running it again starts from `environments.yml`. To fill in
+   `environments.yml` by hand instead, see
+   [The environments](#the-environments). Give `valueSet` only if the
+   workspace has a variable library with a value set of that exact name.
 3. **Connect dev to Git** (Workspace settings > Git integration) on
    `develop`, with `fabric-workspace` as the Git folder.
 4. **Commit the items of dev** from **Source control** in the workspace.
@@ -93,12 +99,19 @@ compares no workspace, and a change to the workspace installs no Node.js.
 7. **Prepare the credentials and connections** listed in
    [Before you start](#before-you-start).
 8. **Create the pipelines** of [Deploy from CI](#deploy-from-ci).
-9. **Check the first deployment** before running it:
-   `uv run python scripts/deploy.py --environment prod --plan`.
+9. **Check everything** before the first run: put the credentials of
+   each environment in `.env.<environment>` (as `.env.example`; Git
+   ignores them) and run `uv run python scripts/init.py doctor --plan`.
+   For each environment deployed by a branch it checks that the service
+   principal signs in, in the tenant `environments.yml` gives, that it
+   finds the workspace, that the environment connected to Git is on its
+   branch and folder with Git credentials, and what `deploy.py --plan`
+   would send to the others. It changes nothing and prints no secret.
 
 ### What to keep
 
-A new repository needs only what it uses. Always keep `environments.yml`,
+A new repository needs only what it uses; `init.py repo` deletes the
+rest for you, from your answers. Always keep `environments.yml`,
 `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`,
 `fabric-workspace/`, `scripts/environments.py`, `common.py`, `resolve.py`
 and `deploy.py`, and the pipelines of one platform. The rest can go:
